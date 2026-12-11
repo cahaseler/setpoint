@@ -295,6 +295,17 @@ export class LibAccountManager {
 			// the full section list is safe and idempotent.
 			safeOnChange([...STATE_SECTIONS]);
 		}
+		// A completed live re-read is fresh state even when it found nothing new.
+		// The lib fires onStateChange only for sections whose content changed, so
+		// marking freshness there alone would leave an unchanged account stale,
+		// and every later refreshState would force another get_status — which
+		// the game refuses within a tick as read_repeat_limited.
+		const refreshAndMark = account.refresh.bind(account);
+		(account as { refresh: LibManagedAccount["refresh"] }).refresh = async () => {
+			const after = await refreshAndMark();
+			markStateFresh(account);
+			return after;
+		};
 		const onDrift = this.opts.onDrift;
 		if (onDrift) {
 			const originalRefresh = account.refresh.bind(account);
