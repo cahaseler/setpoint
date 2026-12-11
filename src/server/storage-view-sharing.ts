@@ -19,7 +19,7 @@ import type { LibManagedAccount } from "../accounts/lib-types.js";
  *
  * Anything that might have changed storage drops every view held for the
  * account: a change to its state cache (a deposit or withdraw moves cargo or
- * credits) and any raw mutation sent for it (`forgetStorageViews`). A failed
+ * credits) and any raw mutation for it, once it has run (`forgetStorageViews`). A failed
  * view is never kept.
  *
  * Keyed by account object identity, like `hold-state.ts` and
