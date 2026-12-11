@@ -661,6 +661,39 @@ describe("LibAccountManager", () => {
 			expect(isStateStale(account as object, undefined, 1_000_000 + 1_000)).toBe(false); // within TTL of the re-mark
 			expect(isStateStale(account as object, undefined, 1_000_000 + 40_000)).toBe(true); // past TTL of the re-mark
 		});
+
+		test("a refresh that changes nothing still re-marks the account fresh", async () => {
+			const { client, accounts } = setup([player("Alpha", "pid-a")]);
+			const mgr = new LibAccountManager(client, { clerkApiKey: "k" }, { onStateChange: () => {} });
+			await mgr.connect();
+
+			// The fake's refresh() fires no onStateChange, as the lib's does when the
+			// re-read matches the cache.
+			const account = mgr.getByPlayerId("pid-a");
+			if (!account || account !== accounts.get("Alpha")) throw new Error("expected account");
+
+			const nowSpy = spyOn(Date, "now").mockReturnValue(1_000_000);
+			await account.refresh();
+			nowSpy.mockRestore();
+
+			expect(isStateStale(account as object, undefined, 1_000_000 + 1_000)).toBe(false);
+			expect(isStateStale(account as object, undefined, 1_000_000 + 40_000)).toBe(true);
+		});
+
+		test("a failed refresh does not mark the account fresh", async () => {
+			const { client, accounts } = setup([player("Alpha", "pid-a")]);
+			const fake = accounts.get("Alpha") as unknown as { refresh: () => Promise<GameState> };
+			fake.refresh = () => Promise.reject(new Error("read_repeat_limited"));
+			const nowSpy = spyOn(Date, "now").mockReturnValue(1_000_000);
+			const mgr = new LibAccountManager(client, { clerkApiKey: "k" });
+			await mgr.connect();
+
+			nowSpy.mockReturnValue(1_000_000 + 40_000);
+			await expect(mgr.getByPlayerId("pid-a")?.refresh()).rejects.toThrow("read_repeat_limited");
+			nowSpy.mockRestore();
+
+			expect(isStateStale(fake, undefined, 1_000_000 + 40_000)).toBe(true);
+		});
 	});
 	describe("pirate radio", () => {
 		test("forwards pirate_radio pushes to onPirateRadio", async () => {
