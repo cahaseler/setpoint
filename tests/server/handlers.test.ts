@@ -2813,6 +2813,64 @@ describe("handleRawAction", () => {
 		expect(after["shared"]).toBeUndefined();
 	});
 
+	test("keeps answering a repeated storage view while a raw mutation is queued, and reads again once it has run", async () => {
+		let views = 0;
+		let runCraft: () => void = () => {};
+		const account = new FakeLibManagedAccount({
+			playerId: "p1",
+			username: "TestPlayer",
+			handlers: {
+				view: () => {
+					views++;
+					return { result: { items: views }, structuredContent: { items: views } };
+				},
+			},
+		});
+		// The craft stays queued until the test lets it run, as the game holds a
+		// mutation for the next tick.
+		const send = account.send.bind(account);
+		account.send = (tool, action, params) =>
+			action === "craft"
+				? new Promise((resolve) => {
+						runCraft = () => resolve(send(tool, action, params));
+					})
+				: send(tool, action, params);
+		const ctx = makeContext({ accounts: [account] });
+		const raw = (
+			toolGroup: string,
+			action: string,
+			params: Record<string, unknown>,
+		): Promise<Response> =>
+			handleRawAction(
+				new Request("http://localhost/accounts/p1/raw", {
+					method: "POST",
+					body: JSON.stringify({ toolGroup, action, params }),
+					headers: { "Content-Type": "application/json" },
+				}),
+				{ playerId: "p1" },
+				ctx,
+			);
+		const faction = { target: "faction" };
+
+		await raw("spacemolt_storage", "view", faction);
+		const crafted = raw("spacemolt", "craft", { recipe_id: "refine_steel" });
+		const whileQueued = (await (await raw("spacemolt_storage", "view", faction)).json()) as Record<
+			string,
+			unknown
+		>;
+		expect(views).toBe(1);
+		expect(whileQueued["shared"]).toBe(true);
+
+		runCraft();
+		await crafted;
+		const afterRun = (await (await raw("spacemolt_storage", "view", faction)).json()) as Record<
+			string,
+			unknown
+		>;
+		expect(views).toBe(2);
+		expect(afterRun["shared"]).toBeUndefined();
+	});
+
 	test("refuses a raw mutation with 503 while the account is held after a handover, but serves queries", async () => {
 		let jumps = 0;
 		let statuses = 0;

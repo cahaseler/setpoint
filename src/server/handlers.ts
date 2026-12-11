@@ -1019,11 +1019,13 @@ export async function handleRawAction(
 			});
 		}
 		// A raw mutation may move storage in ways the state cache does not show,
-		// such as a transfer between storage compartments. Views are dropped when
-		// it is sent and again when it has run, so none taken while it was queued
-		// outlives it.
+		// such as a transfer between storage compartments. Views are dropped once
+		// it has run, so none taken before it outlives it. They are kept while it
+		// is queued: storage cannot change until it runs, and the game refuses a
+		// repeated view meanwhile, so a caller interleaving views with queued
+		// mutations (one view per craft submitted) would otherwise be refused
+		// on every view after the first.
 		const isMutation = ACTIONS[`${resolvedToolGroup}/${action}`]?.kind === "mutation";
-		if (isMutation) forgetStorageViews(account);
 
 		// account.send() dispatches to query/mutate by the spec's mutation flag.
 		// Mutations resolve with { command, tick, delta, autoDocked?, autoUndocked? };
