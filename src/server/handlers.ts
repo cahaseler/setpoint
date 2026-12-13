@@ -595,8 +595,21 @@ export async function handleExecuteGoal(
 	const goalCtx = makeLibGoalContext(resolveLive, goalController.signal);
 	// Non-forced: escalates to a live refresh only if the cache is stale (idle
 	// account), so a one-off goal's precondition check doesn't silently no-op
-	// against externally-drifted state.
-	await goalCtx.refreshState();
+	// against externally-drifted state. A failed read (the account is
+	// reconnecting, the game errored) must release the claim: nothing else
+	// will, and every later goal on the account would be refused with 409.
+	try {
+		await goalCtx.refreshState();
+	} catch (err) {
+		ctx.claimedAccounts.delete(actualId);
+		log.warn(
+			`[${actualId}] Sync goal not started: ${goalType} — reading the account's state failed: ${errorMessage(err)}`,
+		);
+		return errorResponse(
+			`Could not read the account's state to start ${goalType}: ${errorMessage(err)}`,
+			503,
+		);
+	}
 	const goalPromise = withAccountLogging(resolveLive, () => goal.execute(goalCtx));
 
 	ctx.executingGoals.set(actualId, {
@@ -796,9 +809,15 @@ export async function handleExecuteGoalAsync(
 		return errorResponse(formatGoalError(err), 400);
 	}
 
-	const job = ctx.jobManager.create(actualId, goalType, opts);
-	// jobManager.isRunning() is now the durable "busy" record for this account.
-	ctx.claimedAccounts.delete(actualId);
+	let job: ReturnType<typeof ctx.jobManager.create>;
+	try {
+		job = ctx.jobManager.create(actualId, goalType, opts);
+	} finally {
+		// On success jobManager.isRunning() is now the durable "busy" record for
+		// this account; on a failed write nothing is running. Either way the
+		// claim has done its job.
+		ctx.claimedAccounts.delete(actualId);
+	}
 
 	try {
 		const jobController = new AbortController();
