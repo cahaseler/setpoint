@@ -2170,6 +2170,41 @@ describe("handleExecuteGoal", () => {
 		expect(res.status).toBe(409);
 	});
 
+	test("a failed state read before the goal starts answers 503 and releases the account", async () => {
+		// Seen live: the account's socket dropped as the goal arrived, the
+		// pre-goal re-read failed, and the claim was never released, so every
+		// later goal on the account got 409 until a restart.
+		const account = makeAccount("p1");
+		markStateFresh(account, 0); // stale, so the handler re-reads it
+		let reads = 0;
+		account.refresh = () => {
+			reads++;
+			return Promise.reject(new Error("account is reconnecting"));
+		};
+		const ctx = makeContext({ accounts: [account] });
+		const submit = (): Promise<Response> =>
+			handleExecuteGoal(
+				new Request("http://localhost/accounts/p1/goal", {
+					method: "POST",
+					body: JSON.stringify({ type: "ensure-undocked" }),
+					headers: { "Content-Type": "application/json" },
+				}),
+				{ playerId: "p1" },
+				ctx,
+			);
+
+		const res = await submit();
+		expect(res.status).toBe(503);
+		expect(((await res.json()) as { error: string }).error).toContain("account is reconnecting");
+		expect(ctx.claimedAccounts.has("p1")).toBe(false);
+		expect(ctx.executingGoals.has("p1")).toBe(false);
+
+		// The next submission is not refused as "already being processed".
+		const again = await submit();
+		expect(again.status).toBe(503);
+		expect(reads).toBe(2);
+	});
+
 	test("a goal's warnings name the account and ship it ran on", async () => {
 		// The low-fuel warning comes from deep inside ensure-fueled, a module that
 		// knows nothing of accounts. A log monitor filtering on ship or account
@@ -2470,6 +2505,49 @@ describe("handleExecuteGoal", () => {
 // ── Execute Goal Async ───────────────────────────────────────────────
 
 describe("handleExecuteGoalAsync", () => {
+	test("releases the account's claim when the job record cannot be written", async () => {
+		const account = makeAccount("p1");
+		const ctx = makeContext({ accounts: [account] });
+		ctx.jobManager.create = () => {
+			throw new Error("database is locked");
+		};
+		const req = new Request("http://localhost/accounts/p1/goal/async", {
+			method: "POST",
+			body: JSON.stringify({ type: "ensure-undocked" }),
+			headers: { "Content-Type": "application/json" },
+		});
+
+		await expect(handleExecuteGoalAsync(req, { playerId: "p1" }, ctx)).rejects.toThrow(
+			"database is locked",
+		);
+		expect(ctx.claimedAccounts.has("p1")).toBe(false);
+	});
+
+	test("a failed state read while setting up an async goal fails the job and leaves the account free", async () => {
+		const account = makeAccount("p1");
+		markStateFresh(account, 0); // stale, so the goal re-reads it
+		account.refresh = () => Promise.reject(new Error("account is reconnecting"));
+		const ctx = makeContext({ accounts: [account] });
+		const submit = (): Promise<Response> =>
+			handleExecuteGoalAsync(
+				new Request("http://localhost/accounts/p1/goal/async", {
+					method: "POST",
+					body: JSON.stringify({ type: "ensure-undocked" }),
+					headers: { "Content-Type": "application/json" },
+				}),
+				{ playerId: "p1" },
+				ctx,
+			);
+
+		const res = await submit();
+		expect(res.status).toBe(500);
+		expect(((await res.json()) as { error: string }).error).toContain("account is reconnecting");
+		expect(ctx.jobManager.listByAccount("p1", 1)[0]?.status).toBe("failed");
+		expect(ctx.jobManager.isRunning("p1")).toBe(false);
+		expect(ctx.claimedAccounts.has("p1")).toBe(false);
+		expect((await submit()).status).toBe(500);
+	});
+
 	test("returns 202 with job_id for valid goal", async () => {
 		const account = makeAccount("p1");
 		const ctx = makeContext({ accounts: [account] });
