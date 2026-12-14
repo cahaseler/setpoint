@@ -31,6 +31,6 @@
 	},
 	"dependencies": {
 		"@setpoint/protocol": "workspace:*",
-		"@spacemolt/lib": "21.0.0"
+		"@spacemolt/lib": "24.0.0"
 	}
 }
