@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { ConnectionClosedError } from "@spacemolt/lib";
+import type { WebSocketLike } from "@spacemolt/lib";
 import { GameCallGate, ipBlockDurationMs } from "../../src/accounts/game-call-gate.js";
 
 const BLOCK_MESSAGE =
@@ -293,19 +294,17 @@ describe("GameCallGate", () => {
 			expect(clock.slept).toEqual([]);
 		});
 
-		test("a 4003 refusal holds every account's next open for its retry_after", async () => {
+		test("a 4003 refusal is logged and left to the lib, which pauses every open itself", async () => {
 			const clock = fakeClock();
 			const gate = new GameCallGate(clock);
 			const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
 			gate.noteConnectionClosed(refusal(30));
+			const warnings = warnSpy.mock.calls.length;
 			warnSpy.mockRestore();
+			expect(warnings).toBe(1);
 
-			const start = clock.now();
-			let openedAt = 0;
-			await gate.scheduleOpen({ ...openRequest(), accountId: "Bravo" }, async () => {
-				openedAt = clock.now();
-			});
-			expect(openedAt - start).toBe(30_000);
+			await gate.scheduleOpen({ ...openRequest(), accountId: "Bravo" }, async () => {});
+			expect(clock.slept).toEqual([]);
 		});
 
 		test("a refusal does not hold sends on open connections", async () => {
@@ -320,19 +319,16 @@ describe("GameCallGate", () => {
 			expect(clock.slept).toEqual([]);
 		});
 
-		test("a later, shorter refusal does not shorten the hold, and only the first is logged", async () => {
+		test("refusals inside a logged refusal's wait are not logged again", () => {
 			const clock = fakeClock();
 			const gate = new GameCallGate(clock);
 			const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
 			gate.noteConnectionClosed(refusal(30));
 			gate.noteConnectionClosed(refusal(5));
+			gate.noteConnectionClosed(refusal(40));
 			const warnings = warnSpy.mock.calls.length;
 			warnSpy.mockRestore();
 			expect(warnings).toBe(1);
-
-			const start = clock.now();
-			await gate.scheduleOpen(openRequest(), async () => {});
-			expect(clock.now() - start).toBe(30_000);
 		});
 
 		test("other closes leave no hold", async () => {
@@ -359,7 +355,7 @@ describe("GameCallGate", () => {
 			const clock = fakeClock();
 			const gate = new GameCallGate({ ...clock, heldOpenSpacingMs: 600 });
 			const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-			gate.noteConnectionClosed(refusal(1));
+			gate.noteFailure(new Error("Your IP has been temporarily blocked. Try again in 1 seconds."));
 			warnSpy.mockRestore();
 
 			// Held, then released first.
@@ -368,7 +364,7 @@ describe("GameCallGate", () => {
 			await gate.scheduleOpen(openRequest(), async () => {});
 			// And the next one waits another.
 			await gate.scheduleOpen(openRequest(), async () => {});
-			expect(clock.slept).toEqual([1_000, 600, 600]);
+			expect(clock.slept).toEqual([6_000, 600, 600]);
 		});
 
 		test("with no hold, opens are not spaced by the gate", async () => {
@@ -382,7 +378,7 @@ describe("GameCallGate", () => {
 		test("a held open is abandoned, not attempted, when the lib aborts it", async () => {
 			const gate = new GameCallGate({ now: () => 0, sleep: () => new Promise<void>(() => {}) });
 			const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-			gate.noteConnectionClosed(refusal(30));
+			gate.noteFailure(new Error(BLOCK_MESSAGE));
 			warnSpy.mockRestore();
 			const controller = new AbortController();
 			let opened = false;
@@ -401,8 +397,19 @@ describe("GameCallGate", () => {
 			sessionId: "s1",
 			signal,
 		});
-		/** An open the test answers by hand. */
-		const pendingOpen = (): {
+		const fakeSocket = (): WebSocketLike => ({
+			send: () => {},
+			close: () => {},
+			addEventListener: () => {},
+		});
+		/**
+		 * An open the test answers by hand. Like the lib's, it starts its socket
+		 * through the gate's factory, after `queued` (the lib's own pacing) resolves.
+		 */
+		const pendingOpen = (
+			gate: () => GameCallGate,
+			queued: Promise<void> = Promise.resolve(),
+		): {
 			open: () => Promise<void>;
 			answer: () => void;
 			started: () => boolean;
@@ -410,9 +417,11 @@ describe("GameCallGate", () => {
 			let answer: () => void = () => {};
 			let started = false;
 			return {
-				open: () => {
+				open: async () => {
+					await queued;
 					started = true;
-					return new Promise<void>((resolve) => {
+					gate().webSocketFactory("wss://game.test/ws/v2");
+					await new Promise<void>((resolve) => {
 						answer = resolve;
 					});
 				},
@@ -446,8 +455,12 @@ describe("GameCallGate", () => {
 		test("further opens wait until one of two unanswered opens is answered, then go spaced", async () => {
 			const clock = fakeClock();
 			const timers = manualTimers();
-			const gate = new GameCallGate({ ...clock, setTimer: timers.setTimer });
-			const opens = [pendingOpen(), pendingOpen(), pendingOpen(), pendingOpen()];
+			const gate = new GameCallGate({
+				...clock,
+				setTimer: timers.setTimer,
+				createSocket: fakeSocket,
+			});
+			const opens = [1, 2, 3, 4].map(() => pendingOpen(() => gate));
 			const [a, b, c, d] = opens as [
 				ReturnType<typeof pendingOpen>,
 				ReturnType<typeof pendingOpen>,
@@ -475,9 +488,13 @@ describe("GameCallGate", () => {
 		test("an open left unanswered gives up its place after the stall time, logged once", async () => {
 			const clock = fakeClock();
 			const timers = manualTimers();
-			const gate = new GameCallGate({ ...clock, setTimer: timers.setTimer });
+			const gate = new GameCallGate({
+				...clock,
+				setTimer: timers.setTimer,
+				createSocket: fakeSocket,
+			});
 			const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-			const [a, b, c] = [pendingOpen(), pendingOpen(), pendingOpen()];
+			const [a, b, c] = [pendingOpen(() => gate), pendingOpen(() => gate), pendingOpen(() => gate)];
 
 			void gate.scheduleOpen(request(), a.open);
 			void gate.scheduleOpen(request(), b.open);
@@ -493,9 +510,96 @@ describe("GameCallGate", () => {
 			expect(warnings).toBe(1);
 		});
 
+		test("an open still in the lib's pacing queue keeps its place without a stall clock", async () => {
+			const clock = fakeClock();
+			const timers = manualTimers();
+			const gate = new GameCallGate({
+				...clock,
+				setTimer: timers.setTimer,
+				createSocket: fakeSocket,
+			});
+			const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+			let leaveQueue: () => void = () => {};
+			const queue = new Promise<void>((resolve) => {
+				leaveQueue = resolve;
+			});
+			const [a, b, c] = [
+				pendingOpen(() => gate, queue),
+				pendingOpen(() => gate, queue),
+				pendingOpen(() => gate),
+			];
+
+			void gate.scheduleOpen(request(), a.open);
+			void gate.scheduleOpen(request(), b.open);
+			void gate.scheduleOpen(request(), c.open);
+			await settle();
+			// Both places are held by opens the lib is still pacing: no socket, no clock.
+			expect(timers.live()).toBe(0);
+			timers.fireAll();
+			await settle();
+			expect(c.started()).toBe(false);
+
+			leaveQueue();
+			await settle();
+			expect([a.started(), b.started()]).toEqual([true, true]);
+			expect(timers.live()).toBe(2);
+			const warnings = warnSpy.mock.calls.length;
+			warnSpy.mockRestore();
+			expect(warnings).toBe(0);
+		});
+
+		test("a socket starts the stall clock of the open it belongs to, found across awaits", async () => {
+			const clock = fakeClock();
+			const timers = manualTimers();
+			const gate = new GameCallGate({
+				...clock,
+				setTimer: timers.setTimer,
+				createSocket: fakeSocket,
+			});
+			let leaveQueue: () => void = () => {};
+			const queue = new Promise<void>((resolve) => {
+				leaveQueue = resolve;
+			});
+			const waiting = pendingOpen(() => gate, queue);
+			const going = pendingOpen(() => gate);
+
+			void gate.scheduleOpen(request(), waiting.open);
+			void gate.scheduleOpen(request(), going.open);
+			await settle();
+			expect(timers.live()).toBe(1);
+
+			leaveQueue();
+			await settle();
+			expect(timers.live()).toBe(2);
+			going.answer();
+			waiting.answer();
+			await settle();
+			expect(timers.live()).toBe(0);
+		});
+
+		test("a socket created outside any open is created and starts no clock", () => {
+			const timers = manualTimers();
+			let created = 0;
+			const gate = new GameCallGate({
+				...fakeClock(),
+				setTimer: timers.setTimer,
+				createSocket: () => {
+					created++;
+					return fakeSocket();
+				},
+			});
+			gate.webSocketFactory("wss://game.test/ws/v2");
+			expect(created).toBe(1);
+			expect(timers.live()).toBe(0);
+		});
+
 		test("an open aborted while waiting for a place rejects and takes none", async () => {
-			const gate = new GameCallGate({ ...fakeClock(), setTimer: manualTimers().setTimer });
-			const [a, b] = [pendingOpen(), pendingOpen()];
+			const gate = new GameCallGate({
+				...fakeClock(),
+				setTimer: manualTimers().setTimer,
+				createSocket: fakeSocket,
+			});
+			const [a, b] = [pendingOpen(() => gate), pendingOpen(() => gate)];
 			void gate.scheduleOpen(request(), a.open);
 			void gate.scheduleOpen(request(), b.open);
 			await settle();
@@ -509,7 +613,7 @@ describe("GameCallGate", () => {
 			await expect(waiting).rejects.toThrow("abandoned");
 
 			a.answer();
-			const next = pendingOpen();
+			const next = pendingOpen(() => gate);
 			void gate.scheduleOpen(request(), next.open);
 			await settle();
 			expect(opened).toBe(false);
