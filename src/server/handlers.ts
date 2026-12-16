@@ -880,6 +880,12 @@ export function handleGetJob(_req: Request, params: RouteParams, ctx: HandlerCon
 // metacharacters to reach a different endpoint.
 const RAW_SEGMENT_PATTERN = /^[A-Za-z0-9_]+$/;
 
+/** The station a raw (un)subscribe_market names; absent means the docked station, or every watch. */
+function marketBaseIdParam(params: Record<string, unknown>): string | undefined {
+	const baseId = params["base_id"];
+	return typeof baseId === "string" && baseId.length > 0 ? baseId : undefined;
+}
+
 export async function handleRawAction(
 	req: Request,
 	params: RouteParams,
@@ -998,21 +1004,17 @@ export async function handleRawAction(
 
 	try {
 		// subscribe_market/unsubscribe_market and subscribe_observation/unsubscribe_observation
-		// must go through the lib's typed wrapper methods rather than the generic
-		// account.send() dispatch below — seeding/dropping the market/observation
-		// caches read by GET /accounts/:playerId/market|observation is a side effect
-		// of those wrapper methods specifically, not of the bare query/mutate call.
-		// Routing raw (un)subscribe calls through send() leaves those caches
-		// untouched: a raw resubscribe looks like it worked (server state is
-		// correct) while the local mirror silently keeps serving whatever it held
-		// before, indefinitely, for any item/station with no fresh market_update
-		// push after the fact.
+		// go through the lib's typed wrapper methods rather than the generic
+		// account.send() dispatch below. The lib seeds and drops the caches read by
+		// GET /accounts/:playerId/market|observation either way; the wrappers fix
+		// the response shape callers of these four actions rely on, the snapshot
+		// as both `result` and `structuredContent`.
 		if (resolvedToolGroup === "spacemolt_market" && action === "subscribe_market") {
-			const snapshot = await account.subscribeMarket();
+			const snapshot = await account.subscribeMarket(marketBaseIdParam(actionParams));
 			return jsonResponse({ result: snapshot, structuredContent: snapshot });
 		}
 		if (resolvedToolGroup === "spacemolt_market" && action === "unsubscribe_market") {
-			await account.unsubscribeMarket();
+			await account.unsubscribeMarket(marketBaseIdParam(actionParams));
 			return jsonResponse({ result: null, structuredContent: undefined });
 		}
 		if (resolvedToolGroup === "spacemolt" && action === "subscribe_observation") {

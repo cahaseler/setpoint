@@ -84,34 +84,30 @@ export interface LibManagedAccount {
 	onRateLimited(listener: (info: RateLimitedInfo) => void): () => void;
 	close(): void;
 	/**
-	 * The cached order book for a base, if subscribed. The initial baseline is
-	 * only captured by `subscribeMarket()` itself (it seeds the cache from the
-	 * response) — issuing `spacemolt_market.subscribe_market` via bare
-	 * `query`/`commands`/`send` does NOT populate this cache, since seeding is a
-	 * side effect of the typed wrapper, not of the generic dispatch path. Once
-	 * subscribed, the lib's internal `market_update` listener keeps this cache
-	 * current with incremental deltas regardless of how the subscription itself
-	 * was established.
+	 * The cached order book for a base, if watched. The lib seeds it from the
+	 * `subscribe_market` response, whichever path sent it, and its internal
+	 * `market_update` listener keeps it current with incremental deltas.
 	 */
 	market(baseId: string): MarketBook | undefined;
-	/** Subscribe to the order book of the station you're docked at; seeds the market cache read via `market()`. */
-	subscribeMarket(): Promise<SubscribeMarketResponse>;
 	/**
-	 * Whether a market subscription is currently active. Goes false on its own
-	 * when the ship undocks: the server drops the subscription silently and the
-	 * lib mirrors that. `MarketSubscriptionKeeper` reads this to re-establish a
-	 * subscription an event-stream subscriber still wants.
+	 * Watch the order book of the station you're docked at, or, with a base or
+	 * station POI ID, of another charted station. Each call adds one station;
+	 * read each book with `market(snapshot.base_id)`.
+	 */
+	subscribeMarket(baseId?: string): Promise<SubscribeMarketResponse>;
+	/**
+	 * Whether this account watches at least one station's market, which need
+	 * not be the docked one. Goes false on its own when the ship undocks: the
+	 * server drops every watch silently and the lib mirrors that.
 	 */
 	readonly marketSubscribed: boolean;
-	/** Unsubscribe from the current station's market and drop its cached book. */
-	unsubscribeMarket(): Promise<void>;
+	/** Stop one station's watch by base ID or the POI ID used to subscribe; omit it to stop all. */
+	unsubscribeMarket(baseId?: string): Promise<void>;
 	/**
 	 * The current observation-watch view, if subscribed. As with `market()`,
-	 * only `subscribeObservation()` itself seeds this cache — a bare
-	 * `spacemolt.subscribe_observation` via `query`/`commands`/`send` does not.
-	 * Once subscribed, the lib's internal `observation_update` listener keeps
-	 * this cache current with incremental deltas regardless of how the
-	 * subscription itself was established.
+	 * the lib seeds it from the `subscribe_observation` response, whichever
+	 * path sent it, and its internal `observation_update` listener keeps it
+	 * current with incremental deltas.
 	 */
 	observation(): ObservationView | null;
 	/** Subscribe to a presence change-feed at your current POI/system; seeds the observation cache read via `observation()`. */

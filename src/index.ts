@@ -256,6 +256,7 @@ async function main(): Promise<void> {
 		connectBatchSize: CONNECT_BATCH_SIZE,
 		scheduleSend: gameCallGate.scheduleSend,
 		scheduleOpen: gameCallGate.scheduleOpen,
+		webSocketFactory: gameCallGate.webSocketFactory,
 		// An initial connect refused as rate-limited fails here rather than as a
 		// disconnect, so it is reported to the gate from this hook.
 		onConnectionStage: (_account, _stage, error) => {

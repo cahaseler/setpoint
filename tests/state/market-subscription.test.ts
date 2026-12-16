@@ -3,29 +3,43 @@ import { MarketSubscriptionKeeper } from "../../src/state/market-subscription.js
 
 /**
  * Minimal double for the slice of the lib's account surface the keeper reads.
- * Models the server dropping the subscription on undock.
+ * Like the lib, a watched station has a cached book, and undocking drops every
+ * watch, remote ones included.
  */
 class FakeMarketAccount {
-	marketSubscribed = false;
+	readonly watched = new Set<string>();
 	readonly state: { location: { docked_at: string | null } } = { location: { docked_at: null } };
 	calls = 0;
 	error: Error | null = null;
 
+	get marketSubscribed(): boolean {
+		return this.watched.size > 0;
+	}
+
+	market(baseId: string): unknown {
+		return this.watched.has(baseId) ? { base_id: baseId } : undefined;
+	}
+
 	subscribeMarket(): Promise<unknown> {
 		this.calls++;
 		if (this.error) return Promise.reject(this.error);
-		this.marketSubscribed = true;
+		if (this.state.location.docked_at) this.watched.add(this.state.location.docked_at);
 		return Promise.resolve(undefined);
+	}
+
+	/** A watch on another charted station, as `subscribe_market base_id=…` opens. */
+	watchRemote(baseId: string): void {
+		this.watched.add(baseId);
 	}
 
 	dock(baseId: string): void {
 		this.state.location.docked_at = baseId;
 	}
 
-	/** Undocking voids the subscription server-side; the lib mirrors that. */
+	/** Undocking voids every watch server-side; the lib mirrors that. */
 	undock(): void {
 		this.state.location.docked_at = null;
-		this.marketSubscribed = false;
+		this.watched.clear();
 	}
 }
 
@@ -78,13 +92,25 @@ describe("MarketSubscriptionKeeper", () => {
 	test("does not re-subscribe when a subscription is already live", async () => {
 		const account = new FakeMarketAccount();
 		account.dock("sol_base");
-		account.marketSubscribed = true;
+		account.watchRemote("sol_base");
 		const keeper = new MarketSubscriptionKeeper();
 
 		await keeper.acquire("p1", account);
 		keeper.resubscribeIfDropped("p1", account);
 
 		expect(account.calls).toBe(0);
+	});
+
+	test("subscribes to the docked station when only another station is watched", async () => {
+		const account = new FakeMarketAccount();
+		account.dock("sol_base");
+		account.watchRemote("vega_base");
+		const keeper = new MarketSubscriptionKeeper();
+
+		await keeper.acquire("p1", account);
+
+		expect(account.calls).toBe(1);
+		expect(account.market("sol_base")).toBeDefined();
 	});
 
 	test("a failed subscribe while docked propagates and leaves no holder", async () => {

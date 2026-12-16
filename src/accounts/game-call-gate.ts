@@ -15,13 +15,14 @@
  *   went in during one 120-second block. Every account's new calls now wait
  *   until it lifts, plus a margin.
  *
- * A third signal holds socket opens only: **the game refused a connection**
- * with a 4003 `rate_limited` close, which says how long until it will accept
- * one. The lib makes only the refused account wait that long, so on
- * 2026-11-22 the rest of the fleet kept opening a socket every 0.6s, each one
- * refused and counted as a violation, about 50 in 30s, until the game blocked
- * the IP. Every account's socket opens now wait out the refusal, and an IP
- * block holds them too (see `scheduleOpen`).
+ * Socket opens are held by an IP block too, and at most a few may wait on
+ * the game's answer at once (see `scheduleOpen`). **A refused connection**
+ * (a 4003 `rate_limited` close, which says how long until the game will
+ * accept one) is the lib's to wait out: it pauses every account's opens on
+ * the client for that long. The gate only logs it, since on 2026-11-22 a
+ * refusal that paused just the refused account let the rest of the fleet keep
+ * opening a socket every 0.6s, about 50 refusals in 30s, until the game
+ * blocked the IP.
  *
  * The send holds are applied to every frame the lib sends, through its
  * `scheduleSend` hook (see `scheduleSend`): calls, the lib's own automatic
@@ -36,7 +37,12 @@
  * so that wait has to happen before the call reaches it.
  */
 
-import type { SendAdmissionRequest, TransportAdmissionRequest } from "@spacemolt/lib";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type {
+	SendAdmissionRequest,
+	TransportAdmissionRequest,
+	WebSocketLike,
+} from "@spacemolt/lib";
 import { retryAfterMsFromClose } from "@spacemolt/lib";
 
 import { createLogger } from "../util/logger.js";
@@ -113,6 +119,13 @@ export interface GameCallGateOptions {
 	openStallMs?: number;
 	/** Start a timer, returning its cancel. Separate from `sleep`, which tests fast-forward. */
 	setTimer?: (ms: number, fire: () => void) => () => void;
+	/** Create the actual WebSocket behind `webSocketFactory`. */
+	createSocket?: (url: string) => WebSocketLike;
+}
+
+/** An open the gate let through, told by `webSocketFactory` when its socket actually starts. */
+interface OpenAttempt {
+	socketStarted(): void;
 }
 
 /** The lib's default connect stagger: 60s over its default batch of 100. */
@@ -126,6 +139,9 @@ const HELD_OPEN_SPACING_MS = 600;
 const MAX_OPENS_AWAITING_ANSWER = 2;
 const OPEN_STALL_MS = 10_000;
 
+const createWebSocket = (url: string): WebSocketLike =>
+	new WebSocket(url) as unknown as WebSocketLike;
+
 function startTimer(ms: number, fire: () => void): () => void {
 	const timer = setTimeout(fire, ms);
 	return () => clearTimeout(timer);
@@ -133,14 +149,18 @@ function startTimer(ms: number, fire: () => void): () => void {
 
 export class GameCallGate {
 	private ipBlockedUntil = 0;
-	private opensHeldUntil = 0;
+	/** When the last logged connection refusal's wait ends; later refusals inside it are not logged again. */
+	private refusalLoggedUntil = 0;
 	/** When the next open a hold released may go; spaces them out instead of all at once. */
 	private nextReleasedOpenAt = 0;
 	private readonly heldOpenSpacingMs: number;
 	private readonly maxOpensAwaitingAnswer: number;
 	private readonly openStallMs: number;
 	private readonly setTimer: (ms: number, fire: () => void) => () => void;
-	/** Opens holding a place: sent, or about to be, and not yet answered or stalled. */
+	private readonly createSocket: (url: string) => WebSocketLike;
+	/** The open whose `open()` is running, so `webSocketFactory` can tell it its socket started. */
+	private readonly openAttempt = new AsyncLocalStorage<OpenAttempt>();
+	/** Opens holding a place: let through and not yet answered or stalled. */
 	private opensAwaitingAnswer = 0;
 	private readonly answerWaiters = new Set<() => void>();
 	/** Whether a stall has been logged since the game last answered an open. */
@@ -164,7 +184,9 @@ export class GameCallGate {
 		maxOpensAwaitingAnswer = MAX_OPENS_AWAITING_ANSWER,
 		openStallMs = OPEN_STALL_MS,
 		setTimer = startTimer,
+		createSocket = createWebSocket,
 	}: GameCallGateOptions = {}) {
+		this.createSocket = createSocket;
 		this.heldOpenSpacingMs = heldOpenSpacingMs;
 		this.maxOpensAwaitingAnswer = maxOpensAwaitingAnswer;
 		this.openStallMs = openStallMs;
@@ -262,19 +284,19 @@ export class GameCallGate {
 	}
 
 	/**
-	 * Inspect a closed connection; a 4003 `rate_limited` refusal holds every
-	 * account's socket opens for the `retry_after` it carries.
+	 * Inspect a closed connection; log a 4003 `rate_limited` refusal. The lib
+	 * holds every account's socket opens for the `retry_after` it carries.
 	 */
 	noteConnectionClosed(err: unknown): void {
 		const retryMs = retryAfterMsFromClose(err);
 		if (retryMs === undefined) return;
 		const until = this.now() + retryMs;
-		if (until <= this.opensHeldUntil) return;
-		const fresh = this.opensHeldUntil <= this.now();
-		this.opensHeldUntil = until;
+		if (until <= this.refusalLoggedUntil) return;
+		const fresh = this.refusalLoggedUntil <= this.now();
+		this.refusalLoggedUntil = until;
 		if (fresh) {
 			log.warn(
-				`Game refused a connection as rate-limited; holding every account's connection attempts for ${Math.round(retryMs / 1000)}s, until ${new Date(until).toISOString()}`,
+				`Game refused a connection as rate-limited; every account's connection attempts wait ${Math.round(retryMs / 1000)}s, until ${new Date(until).toISOString()}`,
 			);
 		}
 	}
@@ -347,13 +369,12 @@ export class GameCallGate {
 	};
 
 	/**
-	 * The lib's `scheduleOpen` hook: hold each socket open while the game is
-	 * refusing connections or has blocked the IP. A refused or blocked open
-	 * still counts against the IP, so it must not be attempted at all. The lib
-	 * aborts `signal` when the attempt is abandoned, which ends the hold.
+	 * The lib's `scheduleOpen` hook: hold each socket open while the game has
+	 * blocked the IP. A blocked open still counts against the IP, so it must
+	 * not be attempted at all. The lib aborts `signal` when the attempt is
+	 * abandoned, which ends the hold.
 	 *
-	 * The lib's own start pacing has already let each held open through, so
-	 * when a hold lifts every open it held would go at once: on 2026-11-23 a
+	 * When a hold lifts, every open it held would go at once: on 2026-11-23 a
 	 * 28s hold released about 50 together and 27 of them timed out
 	 * authenticating. Opens are therefore released one per
 	 * `heldOpenSpacingMs`, and an open that arrives while that release is
@@ -368,6 +389,12 @@ export class GameCallGate {
 	 * after `openStallMs` gives up its place, so a hung open cannot stop the
 	 * fleet reconnecting. Opens that waited for a place are released spaced
 	 * out, like those a hold caught.
+	 *
+	 * The lib runs its own connect pacing (its start stagger, batch window and
+	 * pause after a refusal) inside `open()`, so an open can wait there for a
+	 * minute before its socket starts. The stall clock therefore starts when
+	 * the socket does, which `webSocketFactory` reports; time in the lib's
+	 * queue is not time the game has left an open unanswered.
 	 */
 	readonly scheduleOpen = async (
 		request: TransportAdmissionRequest,
@@ -376,7 +403,7 @@ export class GameCallGate {
 		let wasHeld = false;
 		for (;;) {
 			request.signal.throwIfAborted();
-			const waitMs = Math.max(this.opensHeldUntil, this.ipBlockedUntil) - this.now();
+			const waitMs = this.ipBlockedUntil - this.now();
 			if (waitMs > 0) {
 				wasHeld = true;
 				await this.sleepUnlessAborted(waitMs, request.signal);
@@ -398,12 +425,18 @@ export class GameCallGate {
 				if (turn > now) await this.sleepUnlessAborted(turn - now, request.signal);
 				request.signal.throwIfAborted();
 			}
-			const cancelStall = this.setTimer(this.openStallMs, () => {
-				this.noteStalledOpen();
-				releasePlace();
-			});
+			let cancelStall = (): void => {};
+			const attempt: OpenAttempt = {
+				socketStarted: () => {
+					cancelStall();
+					cancelStall = this.setTimer(this.openStallMs, () => {
+						this.noteStalledOpen();
+						releasePlace();
+					});
+				},
+			};
 			try {
-				await open();
+				await this.openAttempt.run(attempt, open);
 				this.stallLogged = false;
 			} finally {
 				cancelStall();
@@ -411,6 +444,17 @@ export class GameCallGate {
 		} finally {
 			releasePlace();
 		}
+	};
+
+	/**
+	 * The lib's `webSocketFactory`: create the socket, and tell the open it
+	 * belongs to that it has now started, which starts that open's stall clock.
+	 * The lib calls it from inside the `open()` that `scheduleOpen` runs, so
+	 * the open is found by async context.
+	 */
+	readonly webSocketFactory = (url: string): WebSocketLike => {
+		this.openAttempt.getStore()?.socketStarted();
+		return this.createSocket(url);
 	};
 
 	/** Hold a place among the opens waiting on the game; returns its release, safe to call twice. */
