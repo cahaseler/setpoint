@@ -3216,11 +3216,10 @@ describe("handleRawAction", () => {
 		expect("notifications" in body).toBe(false);
 	});
 
-	// A bare account.send() has no state-cache side effects — subscribe_market/
-	// unsubscribe_market and subscribe_observation/unsubscribe_observation must
-	// route through the lib's typed wrapper methods instead, or GET
-	// /accounts/:playerId/market|observation keeps serving whatever it last
-	// held, forever, regardless of what raw (un)subscribe calls are made.
+	// subscribe_market/unsubscribe_market and subscribe_observation/
+	// unsubscribe_observation route through the lib's typed wrapper methods,
+	// which seed and drop the caches GET /accounts/:playerId/market|observation
+	// serves and answer with the snapshot as both result and structuredContent.
 
 	test("subscribe_market routes through the typed wrapper so the market cache is actually seeded", async () => {
 		const account = new FakeLibManagedAccount({
@@ -3285,6 +3284,50 @@ describe("handleRawAction", () => {
 		const res = await handleRawAction(req, { playerId: "p1" }, ctx);
 		expect(res.status).toBe(200);
 		expect(account.market("gold_run_extraction_hub")).toBeUndefined();
+	});
+
+	test("subscribe_market and unsubscribe_market pass base_id through to watch another station", async () => {
+		const account = new FakeLibManagedAccount({
+			playerId: "p1",
+			username: "TestPlayer",
+			state: { location: { docked_at: "sol_base" } },
+			handlers: {
+				subscribe_market: (params) => ({
+					result: "ok",
+					structuredContent: {
+						base_id: (params as { base_id?: string } | undefined)?.base_id,
+						items: [],
+					},
+				}),
+			},
+		});
+		const ctx = makeContext({ accounts: [account] });
+		const raw = (action: string): Request =>
+			new Request("http://localhost/accounts/p1/raw", {
+				method: "POST",
+				body: JSON.stringify({
+					toolGroup: "spacemolt_market",
+					action,
+					params: { base_id: "vega_base" },
+				}),
+				headers: { "Content-Type": "application/json" },
+			});
+
+		const subscribed = await handleRawAction(raw("subscribe_market"), { playerId: "p1" }, ctx);
+		expect(subscribed.status).toBe(200);
+		expect(account.calls).toContainEqual({
+			action: "subscribe_market",
+			params: { base_id: "vega_base" },
+		});
+		expect(account.market("vega_base")).toBeDefined();
+
+		const unsubscribed = await handleRawAction(raw("unsubscribe_market"), { playerId: "p1" }, ctx);
+		expect(unsubscribed.status).toBe(200);
+		expect(account.calls).toContainEqual({
+			action: "unsubscribe_market",
+			params: { base_id: "vega_base" },
+		});
+		expect(account.market("vega_base")).toBeUndefined();
 	});
 
 	test("subscribe_observation routes through the typed wrapper so the observation cache is actually seeded", async () => {

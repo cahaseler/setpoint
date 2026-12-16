@@ -5,8 +5,12 @@
  * `market_update` only arrives while `subscribeMarket()` is active, and that
  * subscription belongs to the station the ship is docked at: the server drops
  * it silently on undock (`flushMarketSubscriptions`), and the lib mirrors the
- * drop by clearing `marketSubscribed`. Without this keeper a stream would go
- * quiet after the ship's first departure and never recover.
+ * drop by clearing the station's cached book. Without this keeper a stream
+ * would go quiet after the ship's first departure and never recover.
+ *
+ * The keeper asks whether the docked station itself is watched, not whether
+ * any market is (`marketSubscribed`): a ship can also watch other charted
+ * stations, and a watch on one of those leaves its own station unwatched.
  *
  * Unlike the observation watch, a market subscription cannot exist at all
  * while undocked. So a subscriber attached to a ship in flight is simply held
@@ -25,8 +29,9 @@ const log = createLogger("market-subscription");
 
 /** The account surface this keeper needs — a narrow slice of the lib's `Account`. */
 export interface MarketSubscribable {
-	get marketSubscribed(): boolean;
 	readonly state: { location?: { docked_at?: string | null | undefined } | undefined };
+	/** The cached book for a watched station; `docked_at` is the docked station's base ID. */
+	market(baseId: string): unknown;
 	subscribeMarket(): Promise<unknown>;
 }
 
@@ -37,9 +42,18 @@ interface Holders {
 	pending: Promise<void> | undefined;
 }
 
-const isDocked = (account: MarketSubscribable): boolean =>
-	typeof account.state.location?.docked_at === "string" &&
-	account.state.location.docked_at.length > 0;
+const dockedBaseId = (account: MarketSubscribable): string | undefined => {
+	const dockedAt = account.state.location?.docked_at;
+	return typeof dockedAt === "string" && dockedAt.length > 0 ? dockedAt : undefined;
+};
+
+const isDocked = (account: MarketSubscribable): boolean => dockedBaseId(account) !== undefined;
+
+/** Whether the station the ship is docked at is watched. */
+const watchesDockedStation = (account: MarketSubscribable): boolean => {
+	const baseId = dockedBaseId(account);
+	return baseId !== undefined && account.market(baseId) !== undefined;
+};
 
 export class MarketSubscriptionKeeper {
 	private readonly byPlayerId = new Map<string, Holders>();
@@ -77,7 +91,7 @@ export class MarketSubscriptionKeeper {
 
 	/**
 	 * Subscribes if the account still has stream subscribers, is docked, and
-	 * has no live subscription — call after any state change that could carry
+	 * does not watch its station — call after any state change that could carry
 	 * a dock. A no-op for accounts with no market subscriber.
 	 *
 	 * Failures are logged and left for the next location change to retry.
@@ -85,7 +99,7 @@ export class MarketSubscriptionKeeper {
 	resubscribeIfDropped(playerId: string, account: MarketSubscribable): void {
 		const holders = this.byPlayerId.get(playerId);
 		if (!holders || holders.refs === 0) return;
-		if (account.marketSubscribed || !isDocked(account)) return;
+		if (!isDocked(account) || watchesDockedStation(account)) return;
 
 		void this.subscribeOnce(playerId, account, holders).catch((err: unknown) => {
 			log.warn(`[${playerId}] market subscription could not be established: ${errorMessage(err)}`);
@@ -111,7 +125,7 @@ export class MarketSubscriptionKeeper {
 		account: MarketSubscribable,
 		holders: Holders,
 	): Promise<void> {
-		if (account.marketSubscribed) return Promise.resolve();
+		if (watchesDockedStation(account)) return Promise.resolve();
 		if (holders.pending) return holders.pending;
 
 		const pending = account

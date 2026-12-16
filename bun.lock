@@ -6,7 +6,7 @@
       "name": "sm-dispatcher",
       "dependencies": {
         "@setpoint/protocol": "workspace:*",
-        "@spacemolt/lib": "24.0.0",
+        "@spacemolt/lib": "25.0.0",
       },
       "devDependencies": {
         "@biomejs/biome": "^1.9.0",
@@ -61,7 +61,7 @@
 
     "@setpoint/protocol": ["@setpoint/protocol@workspace:packages/protocol"],
 
-    "@spacemolt/lib": ["@spacemolt/lib@24.0.0", "", {}, "sha512-GOlHEFT3BICnVmsaLHAEMordz3534nOF71gSWhuh8B+tWds1bYluRMPgb93kM3XjhFVa5IJAM0uOMjzw1jzlDA=="],
+    "@spacemolt/lib": ["@spacemolt/lib@25.0.0", "", {}, "sha512-/bUT8UwSU9OHWpIOm+HwxMI7SpgwK123uy9aQcAd0SLSTYqA7SVDeyTIxRtVKtOiHf5kPpASbXUaXbro+4bguQ=="],
 
     "@types/bun": ["@types/bun@1.3.9", "", { "dependencies": { "bun-types": "1.3.9" } }, "sha512-KQ571yULOdWJiMH+RIWIOZ7B2RXQGpL1YQrBtLIV3FqDcCu6FsbFUBwhdKUlCKUpS3PJDsHlJ1QKlpxoVR+xtw=="],
 

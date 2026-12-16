@@ -111,11 +111,11 @@ export class FakeAccount implements LibManagedAccount {
 	}
 	/** No response fidelity needed here — tests seed the cache directly via `setMarketBook`. */
 	marketSubscribed = false;
-	subscribeMarket(): Promise<SubscribeMarketResponse> {
+	subscribeMarket(_baseId?: string): Promise<SubscribeMarketResponse> {
 		this.marketSubscribed = true;
 		return Promise.resolve({} as SubscribeMarketResponse);
 	}
-	unsubscribeMarket(): Promise<void> {
+	unsubscribeMarket(_baseId?: string): Promise<void> {
 		this.marketSubscribed = false;
 		return Promise.resolve();
 	}

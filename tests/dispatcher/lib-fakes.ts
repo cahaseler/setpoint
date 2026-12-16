@@ -229,10 +229,11 @@ export class FakeLibManagedAccount extends FakeLibGoalAccount implements LibMana
 	marketSubscribed = false;
 
 	/** Mirrors the real lib's `subscribeMarket()` — seeds the market cache from the dispatched response. */
-	async subscribeMarket(): Promise<SubscribeMarketResponse> {
-		const res = (await this.dispatch("subscribe_market")) as
-			| { structuredContent?: SubscribeMarketResponse }
-			| undefined;
+	async subscribeMarket(baseId?: string): Promise<SubscribeMarketResponse> {
+		const res = (await this.dispatch(
+			"subscribe_market",
+			baseId === undefined ? undefined : { base_id: baseId },
+		)) as { structuredContent?: SubscribeMarketResponse } | undefined;
 		const snapshot = res?.structuredContent;
 		if (snapshot?.base_id) {
 			const items = new Map<string, MarketItem>();
@@ -250,12 +251,16 @@ export class FakeLibManagedAccount extends FakeLibGoalAccount implements LibMana
 		return snapshot ?? ({} as SubscribeMarketResponse);
 	}
 
-	/** Mirrors the real lib's `unsubscribeMarket()` — drops the cached book for the currently-docked (or last-known) base. */
-	async unsubscribeMarket(): Promise<void> {
-		const baseId = this.state.location?.docked_at ?? this.marketBaseIds()[0];
-		await this.dispatch("unsubscribe_market");
-		if (baseId) this.dropMarketBook(baseId);
-		this.marketSubscribed = false;
+	/** Mirrors the real lib's `unsubscribeMarket()` — drops the named station's book, or every book. */
+	async unsubscribeMarket(baseId?: string): Promise<void> {
+		await this.dispatch(
+			"unsubscribe_market",
+			baseId === undefined ? undefined : { base_id: baseId },
+		);
+		for (const id of this.marketBaseIds()) {
+			if (baseId === undefined || id === baseId) this.dropMarketBook(id);
+		}
+		this.marketSubscribed = this.marketBaseIds().length > 0;
 	}
 
 	observationSubscribed = false;
