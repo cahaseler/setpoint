@@ -109,6 +109,58 @@ describe("runMiningLoop", () => {
 		expect(account.calls.some((c) => c.action === "deposit")).toBe(true);
 	});
 
+	test("after depletion, a sell trip that fails is retried rather than ending the loop with ore aboard", async () => {
+		let docks = 0;
+		const account = new FakeLibGoalAccount(
+			{
+				location: { system_id: "sol", poi_id: "belt_1" },
+				ship: {
+					fuel: 100,
+					max_fuel: 100,
+					hull: 50,
+					max_hull: 50,
+					cargo_capacity: 100,
+					cargo_used: 10,
+				},
+				cargo: [{ item_id: "iron_ore", item_name: "Iron Ore", quantity: 10, size: 1 }],
+			},
+			{
+				mine: () => {
+					throw new SpacemoltError("depleted", "Resources depleted");
+				},
+				travel: (params) => {
+					const id = (params as { id: string }).id;
+					account.setState({ location: { ...account.state.location, poi_id: id } });
+					return fakeMutationResult("travel");
+				},
+				dock: () => {
+					docks++;
+					if (docks === 1) {
+						throw new SpacemoltError("station_in_battle", "The blast doors are shut");
+					}
+					account.setState({ location: { ...account.state.location, docked_at: "sol_base" } });
+					return fakeMutationResult("dock");
+				},
+			},
+		);
+
+		const result = await runMiningLoop(
+			{
+				miningSystemId: "sol",
+				beltPoiId: "belt_1",
+				sellSystemId: "sol",
+				sellStationPoiId: "sol_station",
+				sellBaseId: "sol_base",
+				loopOptions: { maxConsecutiveFailures: 5, retryDelayMs: 1 },
+			},
+			makeLibGoalContext(account),
+		);
+
+		expect(result.success).toBe(true);
+		expect(docks).toBe(2);
+		expect(account.calls.some((c) => c.action === "deposit")).toBe(true);
+	});
+
 	test("stops after a consecutive failure when no route exists to the belt", async () => {
 		const account = new FakeLibGoalAccount(
 			{ location: { system_id: "sol", poi_id: "p" } },

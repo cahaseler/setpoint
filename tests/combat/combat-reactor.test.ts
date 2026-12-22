@@ -57,7 +57,7 @@ function makeHarness(options: {
 	const forceRemoveCalls: string[] = [];
 	const deleteConfigCalls: string[] = [];
 	const loopManager = {
-		getStatus: () => options.loopStatus,
+		getStatus: () => (forceRemoveCalls.length > 0 ? undefined : options.loopStatus),
 		forceRemove: (id: string) => {
 			forceRemoveCalls.push(id);
 			return true;
@@ -104,6 +104,7 @@ function makeHarness(options: {
 		deleteConfigCalls,
 		strategy,
 		combatModeStore,
+		executingGoals,
 	};
 }
 
@@ -315,6 +316,26 @@ describe("external combat driver watchdog", () => {
 		reactor.stop();
 	});
 
+	test("battle updates do not disarm it", async () => {
+		// Updates arrive every tick of a real battle, so a watchdog they cleared
+		// could never fire.
+		const { reactor, strategy } = makeHarness({
+			account: new FakeAccount("p1", "acc-1"),
+			combatMode: "external",
+			heartbeats: new CombatHeartbeatStore(),
+			externalHeartbeatTimeoutMs: 30,
+		});
+		reactor.handle("p1", "battle_started", battleStarted("p1"));
+		const updates = setInterval(
+			() => reactor.handle("p1", "battle_update", { battle_id: "b1" }),
+			5,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 90));
+		clearInterval(updates);
+		expect(strategy.calls).toHaveLength(1);
+		reactor.stop();
+	});
+
 	test("a driver that keeps breathing is left alone", async () => {
 		const account = new FakeAccount("p1", "acc-1");
 		const heartbeats = new CombatHeartbeatStore();
@@ -387,5 +408,94 @@ describe("reactor shutdown", () => {
 
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		expect(strategy.calls).toHaveLength(0);
+	});
+});
+
+describe("combat recovery ownership", () => {
+	const MINING = {
+		type: "mining",
+		running: true,
+		options: { sellSystemId: "sol", sellStationPoiId: "sol_station", sellBaseId: "sol_base" },
+	};
+	const done = { success: true, message: "", alreadySatisfied: false, ticksUsed: 1 };
+
+	test("holds the account as busy while it flies, then frees it", async () => {
+		let finish = (): void => {};
+		const h = makeHarness({
+			account: new FakeAccount("p1", "acc-1"),
+			loopStatus: MINING,
+			recover: () =>
+				new Promise((resolve) => {
+					finish = () => resolve(done);
+				}),
+		});
+		h.reactor.handle("p1", "battle_started", battleStarted("p1"));
+		h.reactor.handle("p1", "battle_ended", battleEnded());
+		expect(h.executingGoals.get("p1")?.goalType).toBe("combat-recovery");
+		await flush();
+		finish();
+		await flush();
+		expect(h.executingGoals.has("p1")).toBe(false);
+		h.reactor.stop();
+	});
+
+	test("is skipped when something else already owns the ship", async () => {
+		let recoveries = 0;
+		const h = makeHarness({
+			account: new FakeAccount("p1", "acc-1"),
+			loopStatus: MINING,
+			recover: async () => {
+				recoveries++;
+				return done;
+			},
+		});
+		h.reactor.handle("p1", "battle_started", battleStarted("p1"));
+		const theirs: ExecutingGoalEntry = {
+			goalType: "go-to-poi",
+			startedAt: "",
+			controller: new AbortController(),
+			progress: { goalType: "go-to-poi", completedSteps: [], remainingSteps: [] },
+			promise: Promise.resolve(),
+		};
+		h.executingGoals.set("p1", theirs);
+		h.reactor.handle("p1", "battle_ended", battleEnded());
+		await flush();
+		expect(recoveries).toBe(0);
+		expect(h.executingGoals.get("p1")).toBe(theirs);
+		h.reactor.stop();
+	});
+
+	test("a second battle stops it, and the ship still gets home after that one", async () => {
+		const signals: Array<AbortSignal | undefined> = [];
+		const h = makeHarness({
+			account: new FakeAccount("p1", "acc-1"),
+			loopStatus: MINING,
+			recover: (ctx) => {
+				signals.push(ctx.signal);
+				return signals.length === 1
+					? new Promise((resolve) =>
+							ctx.signal?.addEventListener("abort", () => resolve({ ...done, success: false })),
+						)
+					: Promise.resolve(done);
+			},
+		});
+		h.reactor.handle("p1", "battle_started", battleStarted("p1"));
+		h.reactor.handle("p1", "battle_ended", battleEnded());
+		await flush();
+		h.reactor.handle("p1", "battle_started", battleStarted("p1", "b2"));
+		expect(signals[0]?.aborted).toBe(true);
+		await flush();
+		h.reactor.handle("p1", "battle_ended", battleEnded("b2"));
+		await flush();
+		expect(signals).toHaveLength(2);
+		expect(h.executingGoals.has("p1")).toBe(false);
+		h.reactor.stop();
+	});
+
+	test("a ship is in combat before its battle id is known", () => {
+		const h = makeHarness({ account: new FakeAccount("p1", "acc-1") });
+		h.reactor.handle("p1", "battle_joined", { player_id: "p1" });
+		expect(h.reactor.isInCombat("p1")).toBe(true);
+		h.reactor.stop();
 	});
 });

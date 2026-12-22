@@ -75,4 +75,51 @@ describe("LibSellOrDepositCargo", () => {
 			target: "self",
 		});
 	});
+
+	const depositing = (accepted: string[]) =>
+		new FakeLibGoalAccount(
+			{
+				location: { docked_at: "station-1" },
+				cargo: [
+					{ item_id: "nitrogen_ice", quantity: 350 },
+					{ item_id: "iron_ore", quantity: 5 },
+				],
+			},
+			{
+				deposit: () => ({
+					command: "deposit",
+					tick: 0,
+					delta: {
+						details: {
+							action: "deposit",
+							requested: 2,
+							succeeded: accepted.length,
+							failed: 2 - accepted.length,
+							results: ["nitrogen_ice", "iron_ore"].map((item_id) =>
+								accepted.includes(item_id)
+									? { item_id, quantity: 1, success: true }
+									: { item_id, quantity: 1, success: false, error: "storage_cap_exceeded" },
+							),
+						},
+					},
+				}),
+			},
+		);
+
+	test("fails when storage refuses everything, so a loop counts it", async () => {
+		const result = await new LibSellOrDepositCargo({
+			depositTarget: "faction",
+			skipMarket: true,
+		}).execute(makeLibGoalContext(depositing([])));
+		expect(result.success).toBe(false);
+		expect(result.message).toContain("nitrogen_ice (storage_cap_exceeded)");
+	});
+
+	test("succeeds when some cargo moved, naming what is still aboard", async () => {
+		const result = await new LibSellOrDepositCargo({ skipMarket: true }).execute(
+			makeLibGoalContext(depositing(["iron_ore"])),
+		);
+		expect(result.success).toBe(true);
+		expect(result.message).toContain("still aboard: nitrogen_ice (storage_cap_exceeded)");
+	});
 });

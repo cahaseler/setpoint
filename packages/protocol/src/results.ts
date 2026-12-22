@@ -261,6 +261,15 @@ export interface RawEnvelope<T = unknown> {
 }
 
 /**
+ * What a failed raw call did in the game:
+ * - `"refused"`: the game answered with an error, so it did not run.
+ * - `"not_sent"`: it never left setpoint, so it did not run.
+ * - `"unknown"`: it may have run. The answer timed out or was unusable, or
+ *   the connection dropped with the call in flight. Check before resending.
+ */
+export type RawFailureOutcome = "refused" | "not_sent" | "unknown";
+
+/**
  * JSON-safe snapshot of a subscribed station's order book (the lib's
  * `account.market(baseId)`), as returned by `GET /accounts/:playerId/market/:baseId`.
  * The lib's `MarketBook.items` is a `Map<item_id, MarketItem>` (not
