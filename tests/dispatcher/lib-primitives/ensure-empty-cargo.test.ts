@@ -21,7 +21,7 @@ describe("LibEnsureEmptyCargo", () => {
 		expect(result.message).toContain("must be docked");
 	});
 
-	test("deposits bulk to personal storage and counts per-item successes", async () => {
+	test("fails naming the refused items when storage takes only some of them", async () => {
 		const account = new FakeLibGoalAccount(
 			{
 				location: { docked_at: "station-1" },
@@ -50,9 +50,9 @@ describe("LibEnsureEmptyCargo", () => {
 			},
 		);
 		const result = await new LibEnsureEmptyCargo().execute(makeLibGoalContext(account));
-		expect(result.success).toBe(true);
+		expect(result.success).toBe(false);
 		expect(result.ticksUsed).toBe(1);
-		expect(result.message).toContain("Deposited 1 item type(s) to storage");
+		expect(result.message).toContain("storage refused steel_plate (storage_full)");
 		expect(account.calls[0]?.action).toBe("deposit");
 		expect(account.calls[0]?.params).toMatchObject({
 			target: "self",

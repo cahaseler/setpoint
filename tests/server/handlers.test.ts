@@ -11,7 +11,12 @@ import type {
 	ObservationUpdateEnvelope,
 	PirateRadioEnvelope,
 } from "@setpoint/protocol";
-import { type ClerkPlayer, type GameState, SpacemoltError } from "@spacemolt/lib";
+import {
+	type ClerkPlayer,
+	ConnectionClosedError,
+	type GameState,
+	SpacemoltError,
+} from "@spacemolt/lib";
 import { GameCallGate } from "../../src/accounts/game-call-gate.js";
 import type { CombatModeStore } from "../../src/combat/combat-mode-store.js";
 import { HazardModeStore } from "../../src/combat/hazard-mode-store.js";
@@ -240,6 +245,209 @@ function makeContext(
 		combatModeStore: new FakeCombatModeStore() as unknown as CombatModeStore,
 	};
 }
+
+/** Let background work started by a handler run to completion. */
+const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+/** A POST with a JSON body, for the ownership tests. */
+const post = (body: unknown): Request =>
+	new Request("http://localhost/", {
+		method: "POST",
+		body: JSON.stringify(body),
+		headers: { "Content-Type": "application/json" },
+	});
+
+const MINING_OPTIONS = {
+	miningSystemId: "sol",
+	beltPoiId: "belt",
+	sellSystemId: "sol",
+	sellStationPoiId: "station",
+	sellBaseId: "base",
+};
+
+/** An account whose first state read blocks until `finish` is called. */
+function accountWithSlowRead(): { account: FakeLibManagedAccount; finish: () => void } {
+	const account = makeAccount("p1", "Al", {
+		location: { system_id: "sol", poi_id: "station", docked_at: "base" },
+	} as GameState);
+	markStateFresh(account, 0);
+	let finish = (): void => {};
+	const blocked = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	account.refresh = async () => {
+		await blocked;
+		return account.state;
+	};
+	return { account, finish };
+}
+
+// ── Ship ownership ───────────────────────────────────────────────────
+
+describe("one driver per ship", () => {
+	const quiet = (): (() => void) => {
+		const spies = [
+			spyOn(console, "warn").mockImplementation(() => {}),
+			spyOn(console, "error").mockImplementation(() => {}),
+		];
+		return () => {
+			for (const spy of spies) spy.mockRestore();
+		};
+	};
+
+	test("an async goal answers its job id while the first state read is still waiting", async () => {
+		const { account, finish } = accountWithSlowRead();
+		const ctx = makeContext({ accounts: [account] });
+		const res = await handleExecuteGoalAsync(
+			post({ type: "ensure-undocked" }),
+			{ playerId: "p1" },
+			ctx,
+		);
+		expect(res.status).toBe(202);
+		expect(account.calls).toHaveLength(0);
+		finish();
+		await settle();
+		expect(account.calls.map((c) => c.action)).toContain("undock");
+	});
+
+	test("an async goal aborted during its first state read never starts", async () => {
+		const { account, finish } = accountWithSlowRead();
+		const ctx = makeContext({ accounts: [account] });
+		const res = await handleExecuteGoalAsync(
+			post({ type: "ensure-undocked" }),
+			{ playerId: "p1" },
+			ctx,
+		);
+		const { job_id } = (await res.json()) as { job_id: string };
+		await handleAbortAccount(post({ force: true }), { playerId: "p1" }, ctx);
+		finish();
+		await settle();
+		expect(account.calls).toHaveLength(0);
+		expect(ctx.jobManager.get(job_id)?.outcome).toBe("aborted");
+	});
+
+	test("a sync goal aborted during its first state read never starts", async () => {
+		const restore = quiet();
+		const { account, finish } = accountWithSlowRead();
+		const ctx = makeContext({ accounts: [account] });
+		const pending = handleExecuteGoal(post({ type: "ensure-undocked" }), { playerId: "p1" }, ctx);
+		await settle();
+		await handleAbortAccount(post({ force: true }), { playerId: "p1" }, ctx);
+		finish();
+		expect((await pending).status).toBe(409);
+		expect(account.calls).toHaveLength(0);
+		expect(ctx.executingGoals.has("p1")).toBe(false);
+		restore();
+	});
+
+	test("an aborted sync goal that settles late leaves its replacement recorded as busy", async () => {
+		let releaseUndock = (): void => {};
+		const account = new FakeLibManagedAccount({
+			playerId: "p1",
+			state: { location: { system_id: "sol", docked_at: "base" } } as GameState,
+			handlers: {
+				undock: () =>
+					new Promise((resolve) => {
+						releaseUndock = () => resolve({ command: "undock", tick: 0, delta: {} });
+					}),
+			},
+		});
+		const ctx = makeContext({ accounts: [account] });
+		const res = await handleExecuteGoal(post({ type: "ensure-undocked" }), { playerId: "p1" }, ctx);
+		await handleAbortAccount(post({ force: true }), { playerId: "p1" }, ctx);
+		const replacement = {
+			goalType: "hazard-retreat",
+			startedAt: "",
+			controller: new AbortController(),
+			progress: { goalType: "hazard-retreat", completedSteps: [], remainingSteps: [] },
+			promise: Promise.resolve(),
+		};
+		ctx.executingGoals.set("p1", replacement);
+		releaseUndock();
+		await res.text();
+		expect(ctx.executingGoals.get("p1")).toBe(replacement);
+	});
+
+	test("goals and loops are refused while setpoint is fleeing, but not for an external driver", async () => {
+		const account = makeAccount("p1");
+		const ctx = makeContext({ accounts: [account] });
+		ctx.isInCombat = () => true;
+		const params = { playerId: "p1" };
+		const loop = { type: "mining", options: MINING_OPTIONS };
+		const goal = { type: "ensure-undocked" };
+
+		for (const res of [
+			await handleExecuteGoal(post(goal), params, ctx),
+			await handleExecuteGoalAsync(post(goal), params, ctx),
+			await handleStartLoop(post(loop), params, ctx),
+			await handleEnsureFleetAsync(post({ members: ["p1"] }), params, ctx),
+		]) {
+			expect(res.status).toBe(409);
+			expect(((await res.json()) as { error: string }).error).toContain("fleeing");
+		}
+
+		await ctx.combatModeStore.set("p1", "external");
+		expect((await handleExecuteGoalAsync(post(goal), params, ctx)).status).toBe(202);
+	});
+
+	test("invalid options for a replacement loop leave the running loop alone", async () => {
+		const ctx = makeContext({ accounts: [makeAccount("p1")], loopRunning: true });
+		const res = await handleStartLoop(
+			post({ type: "mining", options: { miningSystemId: "sol" } }),
+			{ playerId: "p1" },
+			ctx,
+		);
+		expect(res.status).toBe(400);
+		expect(ctx.loopManager.abortLoop).not.toHaveBeenCalled();
+	});
+
+	test("a replacement loop does not start if something took the ship while the old one stopped", async () => {
+		const ctx = makeContext({ accounts: [makeAccount("p1")], loopRunning: true });
+		ctx.loopManager.getPromise = (() =>
+			Promise.resolve().then(() => {
+				ctx.executingGoals.set("p1", {
+					goalType: "hazard-retreat",
+					startedAt: "",
+					controller: new AbortController(),
+					progress: { goalType: "hazard-retreat", completedSteps: [], remainingSteps: [] },
+					promise: Promise.resolve(),
+				});
+			})) as unknown as LoopManager["getPromise"];
+		const res = await handleStartLoop(
+			post({ type: "mining", options: MINING_OPTIONS }),
+			{ playerId: "p1" },
+			ctx,
+		);
+		expect(res.status).toBe(409);
+		expect(ctx.loopManager.startMiningLoop).not.toHaveBeenCalled();
+		expect(ctx.claimedAccounts.has("p1")).toBe(false);
+	});
+
+	test("a failed raw call says whether it was refused or may have run", async () => {
+		const restore = quiet();
+		const failWith = async (err: Error): Promise<Record<string, unknown>> => {
+			const account = new FakeLibManagedAccount({
+				playerId: "p1",
+				handlers: { sell: () => Promise.reject(err) },
+			});
+			const res = await handleRawAction(
+				post({ toolGroup: "spacemolt", action: "sell" }),
+				{ playerId: "p1" },
+				makeContext({ accounts: [account] }),
+			);
+			expect(res.status).toBe(500);
+			return (await res.json()) as Record<string, unknown>;
+		};
+		expect(await failWith(new SpacemoltError("not_docked", "Dock first"))).toMatchObject({
+			code: "not_docked",
+			outcome: "refused",
+		});
+		const dropped = await failWith(new ConnectionClosedError());
+		expect(dropped["outcome"]).toBe("unknown");
+		expect(dropped).not.toHaveProperty("code");
+		restore();
+	});
+});
 
 // ── Health ───────────────────────────────────────────────────────────
 
@@ -2539,13 +2747,17 @@ describe("handleExecuteGoalAsync", () => {
 				ctx,
 			);
 
+		// The id is answered either way; the caller learns of the failure by polling.
 		const res = await submit();
-		expect(res.status).toBe(500);
-		expect(((await res.json()) as { error: string }).error).toContain("account is reconnecting");
-		expect(ctx.jobManager.listByAccount("p1", 1)[0]?.status).toBe("failed");
+		expect(res.status).toBe(202);
+		const { job_id } = (await res.json()) as { job_id: string };
+		await settle();
+		const job = ctx.jobManager.get(job_id);
+		expect(job?.status).toBe("failed");
+		expect(job?.error).toContain("account is reconnecting");
 		expect(ctx.jobManager.isRunning("p1")).toBe(false);
 		expect(ctx.claimedAccounts.has("p1")).toBe(false);
-		expect((await submit()).status).toBe(500);
+		expect((await submit()).status).toBe(202);
 	});
 
 	test("returns 202 with job_id for valid goal", async () => {
@@ -2700,9 +2912,8 @@ describe("handleExecuteGoalAsync", () => {
 
 		const res = await handleExecuteGoalAsync(req, { playerId: "p1" }, ctx);
 		expect(res.status).toBe(202);
-		// 2 = 1 pre-execute refresh (stale cache) + 1 unconditional post-completion refresh
-		// (the fake job's goal.execute()/.then() chain settles via microtasks before this
-		// await resolves, same as the sync handler).
+		await settle();
+		// 2 = 1 pre-execute refresh (stale cache) + 1 unconditional post-completion refresh.
 		expect(account.refreshCalls).toBe(2);
 	});
 
@@ -2743,6 +2954,7 @@ describe("handleExecuteGoalAsync", () => {
 
 		const res = await handleExecuteGoalAsync(req, { playerId: "p1" }, ctx);
 		expect(res.status).toBe(202);
+		await settle();
 		// 1 = 0 pre-execute refresh (fresh cache, skipped) + 1 unconditional post-completion refresh.
 		expect(account.refreshCalls).toBe(1);
 	});

@@ -430,6 +430,25 @@ describe("LoopManager start*Loop methods", () => {
 		expect(manager.abortLoop("p1")).toBe(false);
 	});
 
+	test("a stopped loop that settles late does not remove the loop that replaced it", async () => {
+		const loops = (manager as unknown as { loops: Map<string, unknown> }).loops;
+		let settleOld = (): void => {};
+		const old = {
+			controller: new AbortController(),
+			promise: new Promise<void>((resolve) => {
+				settleOld = resolve;
+			}),
+		};
+		loops.set("p1", old);
+		manager.abortLoop("p1");
+		manager.forceRemove("p1");
+		const replacement = { controller: new AbortController(), promise: new Promise(() => {}) };
+		loops.set("p1", replacement);
+		settleOld();
+		await new Promise((resolve) => setTimeout(resolve, 1));
+		expect(loops.get("p1")).toBe(replacement);
+	});
+
 	test("abortLoop returns true and signals running loop", () => {
 		// Use trading (no getPoi precheck, no API calls before runLoop)
 		const options: TradingLoopApiOptions = {
