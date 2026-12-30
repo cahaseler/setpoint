@@ -23,6 +23,12 @@
  * the ship straight back to the hazard. While the retreat runs it is registered as the account's
  * executing goal (`hazard-retreat`), so a goal or loop submitted meanwhile is
  * refused as busy rather than steering the ship back in.
+ *
+ * A retreat that cannot reach the loop's own station tries the nearest safe
+ * station in the system, then any hazard-free POI there. One that still fails,
+ * or that a battle cuts short, is remembered: setpoint stopped the ship's work
+ * and so still owes it a way out, and each later warning tries again until the
+ * ship is clear, an operator aborts the retreat, or the warnings stop.
  */
 
 import type {
@@ -34,10 +40,16 @@ import type {
 import type { LibAccountManager } from "../accounts/lib-manager.js";
 import type { LibManagedAccount } from "../accounts/lib-types.js";
 import { withAccountLogging } from "../accounts/log-subject.js";
-import type { GoalResult } from "../dispatcher/goals.js";
+import { type GoalResult, failed } from "../dispatcher/goals.js";
 import { LibPrepareAtStation } from "../dispatcher/lib-compounds/prepare-at-station.js";
 import { type LibGoalContext, makeLibGoalContext } from "../dispatcher/lib-goal-context.js";
-import { type AccountReleaseDeps, forceReleaseAccount } from "../server/account-release.js";
+import { LibGoToPoi } from "../dispatcher/lib-primitives/go-to-poi.js";
+import {
+	type AccountReleaseDeps,
+	type ExecutingGoalEntry,
+	forceReleaseAccount,
+	releaseExecutingGoal,
+} from "../server/account-release.js";
 import type { EventBuffer } from "../state/event-buffer.js";
 import { errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
@@ -45,6 +57,20 @@ import { type RecoveryTarget, resolveRecoveryTarget } from "./combat-recovery.js
 import type { HazardModeStore } from "./hazard-mode-store.js";
 
 const log = createLogger("hazard-reactor");
+
+/**
+ * How long an unfinished retreat is remembered without a warning. The game
+ * warns every tick a ship is taking damage, so a gap this long means it left.
+ */
+const UNFINISHED_RETREAT_TTL_MS = 120_000;
+
+/** A retreat still owed to a ship setpoint stopped in a hazard. */
+interface UnfinishedRetreat {
+	loopType: string | undefined;
+	loopOptions: Record<string, unknown> | undefined;
+	goalType: string | undefined;
+	lastWarningAt: number;
+}
 
 export type HazardWarning = NotificationPayloads["hazard_warning"];
 
@@ -56,6 +82,9 @@ export interface HazardReactorDeps extends AccountReleaseDeps {
 	isInCombat?: (playerId: string) => boolean;
 	/** Moves the ship to the chosen station and docks. Defaults to `retreatTo`; injectable for tests. */
 	retreat?: (ctx: LibGoalContext, target: RecoveryTarget) => Promise<GoalResult>;
+	/** Moves the ship to a hazard-free POI when no station will do. Defaults to `LibGoToPoi`. */
+	leave?: (ctx: LibGoalContext, poiId: string) => Promise<GoalResult>;
+	now?: () => number;
 }
 
 /** Dock at the target, without the refuel and repair a full prepare would add — get out first. */
@@ -74,6 +103,7 @@ interface SystemPoi {
 
 export class HazardReactor {
 	private readonly retreating = new Set<string>();
+	private readonly unfinished = new Map<string, UnfinishedRetreat>();
 
 	constructor(private readonly deps: HazardReactorDeps) {}
 
@@ -89,25 +119,38 @@ export class HazardReactor {
 
 		const hullPct = warning.max_hull > 0 ? (warning.hull / warning.max_hull) * 100 : 0;
 		if (setting.mode === "tolerate" && hullPct >= setting.minHullPct) return;
+		const now = this.deps.now?.() ?? Date.now();
+		let owed = this.unfinished.get(playerId);
+		if (owed && now - owed.lastWarningAt > UNFINISHED_RETREAT_TTL_MS) {
+			this.unfinished.delete(playerId);
+			owed = undefined;
+		}
+		if (owed) owed.lastWarningAt = now;
 		if (this.retreating.has(playerId)) return;
 		if (this.deps.isInCombat?.(playerId) === true) return;
 
 		const loopStatus = this.deps.loopManager.getStatus(playerId);
 		const syncGoal = this.deps.executingGoals.get(playerId);
 		const runningJob = this.deps.jobManager.getRunningJob(playerId);
-		if (!loopStatus?.running && !syncGoal && !runningJob) return;
+		const working = loopStatus?.running === true || syncGoal !== undefined || !!runningJob;
+		if (!working && !owed) return;
 
-		const loopType = loopStatus?.running ? loopStatus.type : undefined;
+		const loopType = loopStatus?.running ? loopStatus.type : working ? undefined : owed?.loopType;
 		const loopOptions = loopStatus?.running
 			? (loopStatus.options as Record<string, unknown>)
-			: undefined;
+			: working
+				? undefined
+				: owed?.loopOptions;
+		const goalType =
+			syncGoal?.goalType ?? runningJob?.goalType ?? (working ? undefined : owed?.goalType);
 		const payload: HazardRetreatPayload = {
 			hazard: { type: warning.hazard.type, severity: warning.hazard.severity },
 			hull: warning.hull,
 			maxHull: warning.max_hull,
 			previousLoopType: loopType,
-			previousGoalType: syncGoal?.goalType ?? runningJob?.goalType,
+			previousGoalType: goalType,
 		};
+		this.unfinished.set(playerId, { loopType, loopOptions, goalType, lastWarningAt: now });
 
 		this.retreating.add(playerId);
 		void this.retreat(playerId, payload, hullPct, loopType, loopOptions).finally(() => {
@@ -135,15 +178,20 @@ export class HazardReactor {
 		// slip a loop or goal onto the ship in between.
 		const controller = new AbortController();
 		let finish = (): void => {};
-		const done = new Promise<void>((resolve) => {
-			finish = resolve;
-		});
-		this.deps.executingGoals.set(playerId, {
+		const entry: ExecutingGoalEntry = {
 			goalType: "hazard-retreat",
 			startedAt: new Date().toISOString(),
 			controller,
 			progress: { goalType: "hazard-retreat", completedSteps: [], remainingSteps: [] },
-			promise: done,
+			promise: new Promise<void>((resolve) => {
+				finish = resolve;
+			}),
+		};
+		this.deps.executingGoals.set(playerId, entry);
+		// Combat stops a retreat that is still needed once the battle is over.
+		// Any other abort is an operator taking the ship.
+		controller.signal.addEventListener("abort", () => {
+			if (this.deps.isInCombat?.(playerId) !== true) this.unfinished.delete(playerId);
 		});
 		try {
 			await withAccountLogging(
@@ -152,9 +200,7 @@ export class HazardReactor {
 			);
 		} finally {
 			finish();
-			if (this.deps.executingGoals.get(playerId)?.promise === done) {
-				this.deps.executingGoals.delete(playerId);
-			}
+			releaseExecutingGoal(this.deps.executingGoals, playerId, entry);
 		}
 	}
 
@@ -166,15 +212,6 @@ export class HazardReactor {
 		signal: AbortSignal,
 	): Promise<void> {
 		try {
-			const account = this.mustResolve(playerId);
-			const target =
-				resolveRecoveryTarget(loopType, loopOptions) ?? (await this.nearestStation(account));
-			if (!target) {
-				const message = "no safe station found in this system";
-				log.warn(`[${playerId}] Hazard retreat failed: ${message}`);
-				this.record(playerId, "hazard_retreat_failed", { ...payload, message });
-				return;
-			}
 			// Fly the stopped loop's own routes, if it had any. The caller chose
 			// them to keep this ship out of somewhere — leaving a hazard by way of
 			// a leviathan's system would trade one danger for another.
@@ -182,15 +219,58 @@ export class HazardReactor {
 			const ctx = makeLibGoalContext(() => this.mustResolve(playerId), signal, {
 				routeFor: (targetSystemId) => routes?.[targetSystemId],
 			});
-			const result = await (this.deps.retreat ?? retreatTo)(ctx, target);
-			const done = { ...payload, target, message: result.message };
-			if (result.success) {
+			const hazardPoiId = ctx.state.location?.poi_id;
+			const failures: string[] = [];
+			let tried: RecoveryTarget | undefined;
+
+			const dockAt = async (target: RecoveryTarget): Promise<boolean> => {
+				tried = target;
+				const result = await this.attempt(() => (this.deps.retreat ?? retreatTo)(ctx, target));
+				if (!result.success) {
+					failures.push(`${target.baseId}: ${result.message}`);
+					return false;
+				}
 				log.info(`[${playerId}] Hazard retreat docked at ${target.baseId}`);
-				this.record(playerId, "hazard_retreat_completed", done);
-			} else {
-				log.warn(`[${playerId}] Hazard retreat failed: ${result.message}`);
-				this.record(playerId, "hazard_retreat_failed", done);
+				this.unfinished.delete(playerId);
+				this.record(playerId, "hazard_retreat_completed", {
+					...payload,
+					target,
+					message: result.message,
+				});
+				return true;
+			};
+			// Another try is only for a ship still sitting in the hazard: one that
+			// got under way before failing is already out of it.
+			const stillThere = (): boolean =>
+				!signal.aborted && ctx.state.location?.poi_id === hazardPoiId;
+
+			const own = resolveRecoveryTarget(loopType, loopOptions);
+			if (own && (await dockAt(own))) return;
+			if (stillThere()) {
+				const { station, poiId } = await this.safePlaces(this.mustResolve(playerId));
+				if (station && station.baseId !== own?.baseId && (await dockAt(station))) return;
+				if (!station) failures.push("no safe station found in this system");
+				if (poiId !== undefined && stillThere()) {
+					const result = await this.attempt(() =>
+						(this.deps.leave ?? ((c, id) => new LibGoToPoi(id).execute(c)))(ctx, poiId),
+					);
+					if (result.success) {
+						const message = `Moved to hazard-free ${poiId}, not docked (${failures.join("; ")})`;
+						log.warn(`[${playerId}] Hazard retreat: ${message}`);
+						this.unfinished.delete(playerId);
+						this.record(playerId, "hazard_retreat_completed", { ...payload, message });
+						return;
+					}
+					failures.push(`${poiId}: ${result.message}`);
+				}
 			}
+			const message = failures.join("; ");
+			log.warn(`[${playerId}] Hazard retreat failed: ${message}`);
+			this.record(playerId, "hazard_retreat_failed", {
+				...payload,
+				...(tried ? { target: tried } : {}),
+				message,
+			});
 		} catch (err) {
 			const message = errorMessage(err);
 			log.warn(`[${playerId}] Hazard retreat failed: ${message}`);
@@ -198,27 +278,45 @@ export class HazardReactor {
 		}
 	}
 
+	/** Run one way out, turning a thrown error into a failed result so the next can be tried. */
+	private async attempt(run: () => Promise<GoalResult>): Promise<GoalResult> {
+		try {
+			return await run();
+		} catch (err) {
+			return failed(errorMessage(err), 0);
+		}
+	}
+
 	/**
-	 * The closest station in the current system with no hazard of its own, for
-	 * a goal that has no home or sell station to fall back to. Nearest by POI
-	 * position when the system reports positions, otherwise the first listed.
+	 * Where in the current system a ship can get clear of its hazard: the
+	 * closest station with no hazard of its own, and the closest hazard-free
+	 * POI of any kind. Nearest by POI position when the system reports
+	 * positions, otherwise the first listed.
 	 */
-	private async nearestStation(account: LibManagedAccount): Promise<RecoveryTarget | undefined> {
+	private async safePlaces(
+		account: LibManagedAccount,
+	): Promise<{ station?: RecoveryTarget | undefined; poiId?: string | undefined }> {
 		const systemId = account.state.location?.system_id;
-		if (!systemId) return undefined;
+		if (!systemId) return {};
 		const result = await account.commands.spacemolt.get_system();
 		const content = result.structuredContent;
-		if (!content || !("system" in content)) return undefined;
+		if (!content || !("system" in content)) return {};
 		const pois = content.system.pois as unknown as SystemPoi[];
-		const here = pois.find((p) => p.id === account.state.location?.poi_id)?.position;
-		const stations = pois.filter(
-			(p): p is SystemPoi & { base_id: string } =>
-				p.base_type === "station" && typeof p.base_id === "string" && p.hazard === undefined,
-		);
+		const hereId = account.state.location?.poi_id;
+		const here = pois.find((p) => p.id === hereId)?.position;
 		const distance = (p: SystemPoi): number =>
 			here && p.position ? Math.hypot(p.position.x - here.x, p.position.y - here.y) : 0;
-		const best = [...stations].sort((a, b) => distance(a) - distance(b))[0];
-		return best ? { systemId, poiId: best.id, baseId: best.base_id } : undefined;
+		const safe = pois
+			.filter((p) => p.hazard === undefined && p.id !== hereId)
+			.sort((a, b) => distance(a) - distance(b));
+		const station = safe.find(
+			(p): p is SystemPoi & { base_id: string } =>
+				p.base_type === "station" && typeof p.base_id === "string",
+		);
+		return {
+			station: station ? { systemId, poiId: station.id, baseId: station.base_id } : undefined,
+			poiId: safe[0]?.id,
+		};
 	}
 
 	private record(

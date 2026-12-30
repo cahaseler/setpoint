@@ -53,6 +53,7 @@ export class LibEnsureEmptyCargo implements LibGoal {
 		const BULK_LIMIT = 50;
 		let ticksUsed = 0;
 		let depositedCount = 0;
+		const refused: string[] = [];
 
 		for (let i = 0; i < items.length; i += BULK_LIMIT) {
 			// Check for external cancellation between batches — each bulk deposit
@@ -67,7 +68,7 @@ export class LibEnsureEmptyCargo implements LibGoal {
 				items: batch,
 				target: toFaction ? "faction" : "self",
 			});
-			depositedCount += this.countDepositResults(response.delta.details, dest);
+			depositedCount += this.countDepositResults(response.delta.details, dest, refused);
 			ticksUsed++;
 		}
 
@@ -75,11 +76,17 @@ export class LibEnsureEmptyCargo implements LibGoal {
 			return alreadySatisfied("Cargo is already empty");
 		}
 
+		if (refused.length > 0) {
+			return failed(
+				`Cargo not emptied: ${dest} refused ${refused.join(", ")} (${depositedCount} item type(s) deposited)`,
+				ticksUsed,
+			);
+		}
 		return succeeded(`Deposited ${depositedCount} item type(s) to ${dest}`, ticksUsed);
 	}
 
-	/** Count real successes in a bulk deposit result, logging any per-item failures. */
-	private countDepositResults(details: unknown, dest: string): number {
+	/** Count real successes in a bulk deposit result, logging and adding each refusal to `refused`. */
+	private countDepositResults(details: unknown, dest: string, refused: string[]): number {
 		const bulk = details as BulkDepositResult | undefined;
 		if (!bulk?.results) {
 			// No structured per-item breakdown — assume the batch succeeded.
@@ -90,6 +97,7 @@ export class LibEnsureEmptyCargo implements LibGoal {
 			if (result.success) {
 				succeeded++;
 			} else {
+				refused.push(`${result.item_id} (${result.error ?? result.message ?? "no details"})`);
 				log.warn(
 					`Bulk deposit to ${dest} ${result.item_id} failed: ${result.error ?? result.message ?? "no details"}`,
 				);

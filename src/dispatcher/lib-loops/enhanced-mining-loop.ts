@@ -120,10 +120,7 @@ export async function runEnhancedMiningLoop(
 		};
 
 		const phase = depletedPhase === "selling" ? "selling" : "mining";
-		if (depletedPhase === "selling") {
-			depletedPhase = "done";
-		}
-		return new LibMiningIteration({
+		const iteration = new LibMiningIteration({
 			iterationName: "enhanced-mining-iteration",
 			miningPoiId: options.beltPoiId,
 			runGoal: new LibEnhancedMiningRun({
@@ -141,6 +138,17 @@ export async function runEnhancedMiningLoop(
 			depletedPhase: phase,
 			minFuelReserve: options.minFuelReserve ?? 0,
 		});
+		if (phase !== "selling") return iteration;
+		// Finished only once the last load is actually sold: a failed trip stays
+		// in "selling", so the loop's normal retries apply to it.
+		return {
+			name: iteration.name,
+			execute: async (iterationCtx) => {
+				const result = await iteration.execute(iterationCtx);
+				if (result.success) depletedPhase = "done";
+				return result;
+			},
+		};
 	};
 
 	const baseIgnoreFailure = options.loopOptions?.ignoreFailure;

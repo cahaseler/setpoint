@@ -43,7 +43,8 @@ import { ApiError, HttpError, errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
 import { type LogLevel, getLogLevel, setLogLevel } from "../util/logger.js";
 import type { ExecutingGoalEntry } from "./account-release.js";
-import { forceReleaseAccount } from "./account-release.js";
+import { forceReleaseAccount, releaseExecutingGoal } from "./account-release.js";
+import { startGoalJob } from "./goal-job.js";
 import {
 	createGoal,
 	deprecatedTypeMessage,
@@ -61,6 +62,7 @@ import type {
 	MiningLoopApiOptions,
 	TradingLoopApiOptions,
 } from "./loop-manager.js";
+import { rawFailureOutcome } from "./raw-outcome.js";
 import { forgetStorageViews, shareStorageView } from "./storage-view-sharing.js";
 
 const log = createLogger("handlers");
@@ -491,6 +493,38 @@ export async function handleRegisterAccount(
 
 // ── Goals ───────────────────────────────────────────────────────────
 
+/**
+ * The 409 for a ship setpoint is currently flying out of a battle. An account
+ * in `"external"` mode is exempt: its driver fights through these goals.
+ */
+function fleeingResponse(ctx: HandlerContext, playerId: string): Response | undefined {
+	if (ctx.isInCombat?.(playerId) !== true) return undefined;
+	if (ctx.combatModeStore.get(playerId) === "external") return undefined;
+	return errorResponse(
+		"This ship is in a battle and setpoint is fleeing it. Try again when the battle is over.",
+		409,
+	);
+}
+
+/**
+ * The 409 for an account something already owns: a loop, an async job, a
+ * goal (which includes hazard retreats and combat recovery) or the combat
+ * response. Checked when a goal is submitted and again just before it is
+ * recorded, since combat or a hazard can take the ship in between.
+ */
+function accountBusyResponse(ctx: HandlerContext, playerId: string): Response | undefined {
+	if (ctx.loopManager.isRunning(playerId)) {
+		return errorResponse("A loop is running on this account. Stop it first.", 409);
+	}
+	if (ctx.jobManager.isRunning(playerId)) {
+		return errorResponse("An async goal job is already running on this account.", 409);
+	}
+	if (ctx.executingGoals.has(playerId)) {
+		return errorResponse("A goal is already executing on this account. Try again shortly.", 409);
+	}
+	return fleeingResponse(ctx, playerId);
+}
+
 export async function handleExecuteGoal(
 	req: Request,
 	params: RouteParams,
@@ -508,20 +542,8 @@ export async function handleExecuteGoal(
 
 	const actualId = playerIdOf(account);
 
-	// Block if a loop is running
-	if (ctx.loopManager.isRunning(actualId)) {
-		return errorResponse("A loop is running on this account. Stop it first.", 409);
-	}
-
-	// Block if an async goal job is already running
-	if (ctx.jobManager.isRunning(actualId)) {
-		return errorResponse("An async goal job is already running on this account.", 409);
-	}
-
-	// Block if a sync goal is currently executing
-	if (ctx.executingGoals.has(actualId)) {
-		return errorResponse("A goal is already executing on this account. Try again shortly.", 409);
-	}
+	const busy = accountBusyResponse(ctx, actualId);
+	if (busy) return busy;
 
 	// Block if another submission for this account is mid-flight (claimed
 	// below, before this one has a durable executingGoals/jobManager record).
@@ -580,6 +602,12 @@ export async function handleExecuteGoal(
 		return errorResponse(formatGoalError(err), 400);
 	}
 
+	const taken = accountBusyResponse(ctx, actualId);
+	if (taken) {
+		ctx.claimedAccounts.delete(actualId);
+		return taken;
+	}
+
 	const startTime = Date.now();
 	log.info(`[${actualId}] Sync goal started: ${goalType}`);
 
@@ -593,15 +621,30 @@ export async function handleExecuteGoal(
 
 	const resolveLive = resolveLiveAccount(ctx, actualId);
 	const goalCtx = makeLibGoalContext(resolveLive, goalController.signal);
+	// Recorded as busy before anything is awaited, so an abort, combat or a
+	// hazard retreat during the read below finds this goal and cancels it.
+	const setup = Promise.resolve().then(() => goalCtx.refreshState());
+	const entry: ExecutingGoalEntry = {
+		goalType,
+		goalOptions: opts,
+		startedAt: new Date().toISOString(),
+		controller: goalController,
+		progress,
+		promise: setup,
+	};
+	ctx.executingGoals.set(actualId, entry);
+	// executingGoals is now the durable "busy" record for this account.
+	ctx.claimedAccounts.delete(actualId);
+
 	// Non-forced: escalates to a live refresh only if the cache is stale (idle
 	// account), so a one-off goal's precondition check doesn't silently no-op
 	// against externally-drifted state. A failed read (the account is
-	// reconnecting, the game errored) must release the claim: nothing else
-	// will, and every later goal on the account would be refused with 409.
+	// reconnecting, the game errored) must release the account: nothing else
+	// will, and every later goal on it would be refused with 409.
 	try {
-		await goalCtx.refreshState();
+		await setup;
 	} catch (err) {
-		ctx.claimedAccounts.delete(actualId);
+		releaseExecutingGoal(ctx.executingGoals, actualId, entry);
 		log.warn(
 			`[${actualId}] Sync goal not started: ${goalType} — reading the account's state failed: ${errorMessage(err)}`,
 		);
@@ -610,18 +653,13 @@ export async function handleExecuteGoal(
 			503,
 		);
 	}
+	if (goalController.signal.aborted || req.signal.aborted) {
+		releaseExecutingGoal(ctx.executingGoals, actualId, entry);
+		log.warn(`[${actualId}] Sync goal not started: ${goalType} — aborted while reading state`);
+		return errorResponse(`${goalType} was aborted before it started`, 409);
+	}
 	const goalPromise = withAccountLogging(resolveLive, () => goal.execute(goalCtx));
-
-	ctx.executingGoals.set(actualId, {
-		goalType,
-		goalOptions: opts,
-		startedAt: new Date().toISOString(),
-		controller: goalController,
-		progress,
-		promise: goalPromise,
-	});
-	// executingGoals is now the durable "busy" record for this account.
-	ctx.claimedAccounts.delete(actualId);
+	entry.promise = goalPromise;
 
 	// Stream the response rather than blocking on goalPromise.
 	//
@@ -672,7 +710,7 @@ export async function handleExecuteGoal(
 			clearInterval(keepaliveTimer);
 			reqSignal.removeEventListener("abort", onAbort);
 			const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-			ctx.executingGoals.delete(actualId);
+			releaseExecutingGoal(ctx.executingGoals, actualId, entry);
 
 			if (clientAborted) {
 				log.warn(
@@ -696,7 +734,7 @@ export async function handleExecuteGoal(
 			clearInterval(keepaliveTimer);
 			reqSignal.removeEventListener("abort", onAbort);
 			const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-			ctx.executingGoals.delete(actualId);
+			releaseExecutingGoal(ctx.executingGoals, actualId, entry);
 
 			if (clientAborted) {
 				log.warn(
@@ -737,20 +775,8 @@ export async function handleExecuteGoalAsync(
 
 	const actualId = playerIdOf(account);
 
-	// Block if a loop is running
-	if (ctx.loopManager.isRunning(actualId)) {
-		return errorResponse("A loop is running on this account. Stop it first.", 409);
-	}
-
-	// Block if an async goal job is already running
-	if (ctx.jobManager.isRunning(actualId)) {
-		return errorResponse("An async goal job is already running on this account.", 409);
-	}
-
-	// Block if a sync goal is currently executing
-	if (ctx.executingGoals.has(actualId)) {
-		return errorResponse("A goal is already executing on this account. Try again shortly.", 409);
-	}
+	const busy = accountBusyResponse(ctx, actualId);
+	if (busy) return busy;
 
 	// Block if another submission for this account is mid-flight (claimed
 	// below, before this one has a durable jobManager record).
@@ -809,6 +835,12 @@ export async function handleExecuteGoalAsync(
 		return errorResponse(formatGoalError(err), 400);
 	}
 
+	const taken = accountBusyResponse(ctx, actualId);
+	if (taken) {
+		ctx.claimedAccounts.delete(actualId);
+		return taken;
+	}
+
 	let job: ReturnType<typeof ctx.jobManager.create>;
 	try {
 		job = ctx.jobManager.create(actualId, goalType, opts);
@@ -819,41 +851,18 @@ export async function handleExecuteGoalAsync(
 		ctx.claimedAccounts.delete(actualId);
 	}
 
-	try {
-		const jobController = new AbortController();
-		const jobProgress: ProgressRef = {
-			goalType,
-			goalOptions: opts,
-			completedSteps: [],
-			remainingSteps: [],
-		};
-		const resolveLive = resolveLiveAccount(ctx, actualId);
-		const goalCtx = makeLibGoalContext(resolveLive, jobController.signal);
-		// Non-forced: escalates to a live refresh only if the cache is stale (idle
-		// account), so a one-off goal's precondition check doesn't silently no-op
-		// against externally-drifted state.
-		await goalCtx.refreshState();
-		const jobPromise = withAccountLogging(resolveLive, () => goal.execute(goalCtx))
-			.then(async (result) => {
-				// Refresh state after completion: many mutation responses (deposit, sell, etc.)
-				// don't include V2GameState, leaving the state store stale.
-				try {
-					await resolveLive().refresh();
-				} catch {
-					// Non-critical — state may be slightly stale if this fails
-				}
-				ctx.jobManager.complete(job.jobId, result);
-			})
-			.catch((err: unknown) => {
-				const errMsg = errorMessage(err);
-				log.error(`[${actualId}] Async job ${job.jobId} (${goalType}) failed: ${errMsg}`);
-				ctx.jobManager.fail(job.jobId, errMsg);
-			});
-		ctx.jobManager.registerExecution(job.jobId, jobController, jobProgress, jobPromise);
-	} catch (err) {
-		ctx.jobManager.fail(job.jobId, errorMessage(err));
-		return errorResponse(`Goal setup failed: ${errorMessage(err)}`, 500);
-	}
+	// Answered without waiting for the goal's first state read: while the
+	// account reconnects that read can take minutes, and a caller that timed
+	// out would never learn the id of a job that then runs.
+	startGoalJob(ctx.jobManager, {
+		jobId: job.jobId,
+		playerId: actualId,
+		goalType,
+		goalOptions: opts,
+		goal,
+		resolveLive: resolveLiveAccount(ctx, actualId),
+		refreshFirst: true,
+	});
 
 	return jsonResponse({ job_id: job.jobId }, 202);
 }
@@ -957,6 +966,7 @@ export async function handleRawAction(
 				error: "This account is reconnecting to the game; retry in a few seconds",
 				code: "reconnecting",
 				retry_after: 5,
+				outcome: "not_sent",
 			}),
 			{ status: 503, headers: { "Content-Type": "application/json", "Retry-After": "5" } },
 		);
@@ -973,6 +983,7 @@ export async function handleRawAction(
 				error: `The game has this IP blocked for excessive rate-limit violations; retry in ${retryAfterSeconds}s`,
 				code: "ip_blocked",
 				retry_after: retryAfterSeconds,
+				outcome: "not_sent",
 			}),
 			{
 				status: 503,
@@ -997,6 +1008,7 @@ export async function handleRawAction(
 					"setpoint has just taken over and is still checking this account for a command the previous setpoint left queued; retry in a few seconds",
 				code: "handover",
 				retry_after: 5,
+				outcome: "not_sent",
 			}),
 			{ status: 503, headers: { "Content-Type": "application/json", "Retry-After": "5" } },
 		);
@@ -1075,8 +1087,8 @@ export async function handleRawAction(
 		// Logged as well as returned: the caller sees the error, but without a
 		// daemon-side record a failure can only be investigated from the
 		// caller's own logs. A "No response to …" timeout is ambiguous — the
-		// request may have run — while a closed-socket error means it was never
-		// sent, so the message is kept verbatim.
+		// request may have run — as is a socket that closed with the request in
+		// flight, so the message is kept verbatim. `outcome` carries the verdict.
 		withAccountLogging(
 			() => account,
 			() =>
@@ -1084,7 +1096,15 @@ export async function handleRawAction(
 					`[${playerIdOf(account)}] Raw ${resolvedToolGroup}/${action} failed: ${errorMessage(err)}${apiErr}`,
 				),
 		);
-		return errorResponse(`API call failed: ${errorMessage(err)}${apiErr}`, 500);
+		const code = err instanceof ApiError || err instanceof SpacemoltError ? err.code : undefined;
+		return jsonResponse(
+			{
+				error: `API call failed: ${errorMessage(err)}${apiErr}`,
+				...(code !== undefined ? { code } : {}),
+				outcome: rawFailureOutcome(err),
+			},
+			500,
+		);
 	}
 }
 
@@ -1409,6 +1429,26 @@ export async function handleSetHazardMode(
 	return jsonResponse({ playerId: actualId, ...setting });
 }
 
+/**
+ * The 409 for a ship something other than a loop owns: a goal, a hazard
+ * retreat, combat recovery, an async job or the combat response. Starting a
+ * loop would put two drivers on one ship; the caller waits instead, as a goal
+ * submission does.
+ */
+function loopStartBlockedResponse(ctx: HandlerContext, playerId: string): Response | undefined {
+	const executing = ctx.executingGoals.get(playerId);
+	if (executing) {
+		return errorResponse(
+			`A ${executing.goalType} goal is executing on this account. Try again when it finishes.`,
+			409,
+		);
+	}
+	if (ctx.jobManager.getRunningJob(playerId)) {
+		return errorResponse("An async goal job is already running on this account.", 409);
+	}
+	return fleeingResponse(ctx, playerId);
+}
+
 export async function handleStartLoop(
 	req: Request,
 	params: RouteParams,
@@ -1461,19 +1501,16 @@ export async function handleStartLoop(
 
 	const actualId = playerIdOf(account);
 
-	// Something other than a loop owns the ship — a goal, a hazard retreat, an
-	// async job or a fleet operation. Starting a loop now would put two drivers
-	// on one ship; the caller waits instead, as a goal submission already does.
-	const executing = ctx.executingGoals.get(actualId);
-	if (executing) {
-		return errorResponse(
-			`A ${executing.goalType} goal is executing on this account. Try again when it finishes.`,
-			409,
-		);
+	// Reject bad options before touching a running loop: a typo must not leave
+	// the ship with no loop at all.
+	try {
+		loopSchemas[loopType].parse(opts);
+	} catch (err) {
+		return errorResponse(formatGoalError(err), 400);
 	}
-	if (ctx.jobManager.getRunningJob(actualId)) {
-		return errorResponse("An async goal job is already running on this account.", 409);
-	}
+
+	const owned = loopStartBlockedResponse(ctx, actualId);
+	if (owned) return owned;
 	if (ctx.claimedAccounts.has(actualId)) {
 		return errorResponse("This account is claimed by a fleet operation in progress.", 409);
 	}
@@ -1486,9 +1523,19 @@ export async function handleStartLoop(
 	// LoopStatus.stopping's doc comment for the contract this must honor.
 	if (ctx.loopManager.isRunning(actualId)) {
 		log.info(`[${actualId}] Replacing existing loop with new ${loopType} loop`);
-		ctx.loopManager.abortLoop(actualId);
-		const oldPromise = ctx.loopManager.getPromise(actualId);
-		if (oldPromise) await oldPromise.catch(() => {});
+		// The wait can last a whole transit. The claim keeps other submissions
+		// out, and the checks run again after it, since combat or a hazard
+		// retreat takes a ship without asking for a claim.
+		ctx.claimedAccounts.add(actualId);
+		try {
+			ctx.loopManager.abortLoop(actualId);
+			const oldPromise = ctx.loopManager.getPromise(actualId);
+			if (oldPromise) await oldPromise.catch(() => {});
+		} finally {
+			ctx.claimedAccounts.delete(actualId);
+		}
+		const takenMeanwhile = loopStartBlockedResponse(ctx, actualId);
+		if (takenMeanwhile) return takenMeanwhile;
 	}
 
 	const resolveLive = resolveLiveAccount(ctx, actualId);
@@ -2213,19 +2260,20 @@ async function runCancellable<T>(
 	};
 	const promise = run(controller.signal);
 
-	ctx.executingGoals.set(playerId, {
+	const entry: ExecutingGoalEntry = {
 		goalType,
 		goalOptions,
 		startedAt: new Date().toISOString(),
 		controller,
 		progress,
 		promise,
-	});
+	};
+	ctx.executingGoals.set(playerId, entry);
 
 	try {
 		return await promise;
 	} finally {
-		ctx.executingGoals.delete(playerId);
+		releaseExecutingGoal(ctx.executingGoals, playerId, entry);
 	}
 }
 
@@ -2419,7 +2467,7 @@ function leaderBusyResponse(ctx: HandlerContext, leaderId: string): Response | u
 	if (ctx.claimedAccounts.has(leaderId)) {
 		return errorResponse("Another request for the leader account is in flight.", 409);
 	}
-	return undefined;
+	return fleeingResponse(ctx, leaderId);
 }
 
 /**

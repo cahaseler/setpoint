@@ -1204,8 +1204,10 @@ export class LoopManager {
 		log.info(`[${playerId}] Stopping loop (non-blocking)...`);
 		loop.stopping = true;
 		loop.controller.abort();
+		// A forced release may evict this loop, and a new one take its place,
+		// before it settles; only its own entry is its to remove.
 		loop.promise.finally(() => {
-			this.loops.delete(playerId);
+			if (this.loops.get(playerId) === loop) this.loops.delete(playerId);
 		});
 		return true;
 	}

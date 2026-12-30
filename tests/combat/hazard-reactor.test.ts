@@ -21,6 +21,9 @@ const MINING = {
 	},
 };
 
+const OK: GoalResult = { success: true, message: "", alreadySatisfied: false, ticksUsed: 1 };
+const BLOCKED: GoalResult = { ...OK, success: false, message: "route blocked" };
+
 const warning = (hull: number, maxHull = 400): HazardWarning =>
 	({
 		dose_pct: 8,
@@ -38,10 +41,13 @@ function makeHarness(options: {
 	inCombat?: boolean;
 	retreatResult?: GoalResult;
 	systemPois?: unknown[];
+	leaveResult?: GoalResult;
+	now?: () => number;
 }) {
+	const left: string[] = [];
 	const released: string[] = [];
 	const loopManager = {
-		getStatus: () => options.loopStatus,
+		getStatus: () => (released.length > 0 ? undefined : options.loopStatus),
 		forceRemove: (id: string) => {
 			released.push(id);
 			return true;
@@ -88,6 +94,11 @@ function makeHarness(options: {
 			get: () => options.setting ?? { mode: "retreat" },
 		} as unknown as HazardModeStore,
 		isInCombat: () => options.inCombat === true,
+		...(options.now ? { now: options.now } : {}),
+		leave: async (_ctx, poiId) => {
+			left.push(poiId);
+			return options.leaveResult ?? OK;
+		},
 		retreat: async (ctx, target) => {
 			retreats.push(target);
 			routesSeen.push(ctx.routeFor?.(target.systemId));
@@ -115,6 +126,7 @@ function makeHarness(options: {
 		events,
 		settle,
 		executingGoals,
+		left,
 		executingDuringRetreat: () => executingDuringRetreat,
 	};
 }
@@ -313,5 +325,91 @@ describe("HazardReactor", () => {
 		});
 
 		expect(h.events()).toEqual(["hazard_retreat_started", "hazard_retreat_failed"]);
+	});
+
+	test("a retreat that failed is tried again on the next warning, and not once it is out", async () => {
+		const options = { loopStatus: MINING, retreatResult: BLOCKED };
+		const h = makeHarness(options);
+		await quietly(async () => {
+			h.reactor.handle("p1", warning(380));
+			await h.settle();
+			h.reactor.handle("p1", warning(360));
+			await h.settle();
+			expect(h.retreats).toHaveLength(2);
+			options.retreatResult = OK;
+			h.reactor.handle("p1", warning(340));
+			await h.settle();
+			h.reactor.handle("p1", warning(320));
+			await h.settle();
+		});
+		expect(h.retreats).toHaveLength(3);
+		expect(h.retreats[2]?.baseId).toBe("sol_base");
+	});
+
+	test("falls back to a safe station here when the loop's own cannot be reached", async () => {
+		const options = {
+			loopStatus: MINING,
+			retreatResult: BLOCKED,
+			systemPois: [
+				{ id: "sol_belt" },
+				{ id: "near_station", base_id: "near_base", base_type: "station" },
+			],
+			leaveResult: BLOCKED,
+		};
+		const h = makeHarness(options);
+		await quietly(async () => {
+			h.reactor.handle("p1", warning(380));
+			await h.settle();
+		});
+		expect(h.retreats.map((t) => t.baseId)).toEqual(["sol_base", "near_base"]);
+	});
+
+	test("leaves for a hazard-free POI when the system has no safe station", async () => {
+		const h = makeHarness({
+			runningJob: "go-to-poi",
+			systemPois: [
+				{ id: "sol_belt" },
+				{ id: "hot", hazard: { type: "radiation", severity: 1 } },
+				{ id: "sol_star" },
+			],
+		});
+		await quietly(async () => {
+			h.reactor.handle("p1", warning(380));
+			await h.settle();
+		});
+		expect(h.left).toEqual(["sol_star"]);
+		expect(h.events()).toEqual(["hazard_retreat_started", "hazard_retreat_completed"]);
+	});
+
+	test("an operator's abort ends the retreat for good; a battle only postpones it", async () => {
+		for (const inCombat of [false, true]) {
+			const options = { loopStatus: MINING, retreatResult: BLOCKED, inCombat: false };
+			const h = makeHarness(options);
+			await quietly(async () => {
+				h.reactor.handle("p1", warning(380));
+				const entry = h.executingGoals.get("p1");
+				options.inCombat = inCombat;
+				entry?.controller.abort();
+				await h.settle();
+				options.inCombat = false;
+				const before = h.retreats.length;
+				h.reactor.handle("p1", warning(360));
+				await h.settle();
+				expect(h.retreats.length - before).toBe(inCombat ? 1 : 0);
+			});
+		}
+	});
+
+	test("a failed retreat is forgotten once the warnings have stopped", async () => {
+		let now = 0;
+		const h = makeHarness({ loopStatus: MINING, retreatResult: BLOCKED, now: () => now });
+		await quietly(async () => {
+			h.reactor.handle("p1", warning(380));
+			await h.settle();
+			now = 10 * 60_000;
+			h.reactor.handle("p1", warning(360));
+			await h.settle();
+		});
+		expect(h.retreats).toHaveLength(1);
 	});
 });

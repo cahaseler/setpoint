@@ -81,6 +81,17 @@ describe("SetpointClient", () => {
 		expect(fetchCalls[0]?.init?.body).toBeUndefined();
 	});
 
+	test("a failed raw call exposes its code and outcome", async () => {
+		mockFetch(500, { error: "API call failed: x", code: "not_docked", outcome: "refused" });
+		const err = await new SetpointClient()
+			.account("p1")
+			.raw.spacemolt.undock()
+			.catch((e) => e);
+		expect(err).toBeInstanceOf(SetpointHttpError);
+		expect((err as SetpointHttpError).code).toBe("not_docked");
+		expect((err as SetpointHttpError).outcome).toBe("refused");
+	});
+
 	test("404 throws SetpointHttpError with status and body.error", async () => {
 		mockFetch(404, { error: "not found" });
 		const client = new SetpointClient();

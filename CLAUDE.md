@@ -510,7 +510,7 @@ Use `smctl help goals` for a complete list of goal types and their options.
 
 **Cancelling async work.** `DELETE /accounts/:playerId/abort` reaches goals and fleet operations through the account they run on. A batch spans accounts and records a synthetic owner, so it is reachable only by `DELETE /jobs/:jobId`. Both are idempotent.
 
-**Jobs that cannot be resumed are failed on restart, not left pending.** Resumption goes through `createGoal` and runs per connected account, so a job whose type is not a goal — a fleet operation, a batch — would otherwise sit `pending` for ever and a client polling it would never see a terminal state. `RESUMABLE_TYPES` in `job-manager.ts` is the gate.
+**Jobs that cannot be resumed are failed on restart, not left pending.** Resumption goes through `createGoal` and runs per connected account, so a job whose type is not a goal — a fleet operation, a batch — would otherwise sit `pending` for ever and a client polling it would never see a terminal state. `RESUMABLE_TYPES` in `job-manager.ts` is the gate. A submitted and a resumed job both run through `startGoalJob` (`src/server/goal-job.ts`), so both can be aborted. `POST .../goal/async` answers with the `job_id` before the goal's first state read; if that read fails, the job is reported as failed.
 
 **Every long-running operation has an async sibling, and it is the one to reach for.** Goals, fleet reconciles, fleet moves and batches all offer `POST .../async` returning a `job_id` to poll at `GET /jobs/:jobId`. The point of the daemon is that a caller should not have to think about timeouts, and that submitted work completes even if the caller's own tooling restarts underneath it. Holding a connection open for minutes is fragile at any timeout value: a drop loses the answer, and the client deliberately does not retry POST because a resubmitted mutation can double-execute. Polling is short retryable GETs instead.
 
@@ -555,11 +555,11 @@ On entering combat, setpoint always releases the account from any running loop/g
 
 Game v0.687.0 added POI hazards: radiation, tidal shear and others take a share of hull every tick a ship stays undocked at the POI, or on each mining action, and the ship is lost at zero hull. `HazardReactor` (`src/combat/hazard-reactor.ts`) acts on each `hazard_warning` according to a per-account setting, persisted like combat mode:
 
-- `retreat` (default) — on the first warning, stop setpoint's loop or goal on the ship and dock: at the loop's sell or home station (the combat-recovery target), else at the nearest hazard-free station in the system.
+- `retreat` (default) — on the first warning, stop setpoint's loop or goal on the ship and dock: at the loop's sell or home station (the combat-recovery target), else at the nearest hazard-free station in the system. If neither can be reached it moves to any hazard-free POI in the system. A retreat that still fails, or that a battle cuts short, is tried again on each later warning until the ship is out; an operator's abort ends it.
 - `tolerate` with `minHullPct` — keep working while hull is at or above the floor, then retreat. For ships sent in deliberately, with repair kits aboard.
 - `external` — never intervene.
 
-It only ever acts on work setpoint is running: a ship with no setpoint loop, goal or job is left alone in every mode, as is a ship in combat. The stopped loop is not restarted, since it would go straight back to the hazard. While the retreat runs it is the account's executing goal (`hazard-retreat`), so a loop start or goal submit is refused with 409 until it finishes. Progress is posted on the combat event stream as `hazard_retreat_started` / `_completed` / `_failed`.
+It only ever acts on work setpoint is running, or was running when it began a retreat it has not finished: any other ship with no setpoint loop, goal or job is left alone in every mode, as is a ship in combat. The stopped loop is not restarted, since it would go straight back to the hazard. While the retreat runs it is the account's executing goal (`hazard-retreat`), so a loop start or goal submit is refused with 409 until it finishes. Progress is posted on the combat event stream as `hazard_retreat_started` / `_completed` / `_failed`.
 
 ```bash
 smctl hazard-mode <playerId>                 # Get the current setting
@@ -568,7 +568,9 @@ smctl hazard-mode <playerId> external        # Never intervene
 smctl hazard-mode <playerId> retreat         # Back to the default
 ```
 
-A loop start is refused (409) while anything other than a loop owns the ship — a goal, a hazard retreat, an async job or a fleet claim. It used to check only for another loop, which let a loop start under a running goal and put two drivers on one ship.
+A loop start is refused (409) while anything other than a loop owns the ship — a goal, a hazard retreat, a combat recovery, an async job or a fleet claim. Goals, loops and fleet operations are also refused (409) while setpoint is fleeing a battle with the ship; an account in `external` combat mode is exempt, since its driver fights through goals. Starting a loop over a running one validates the new options first, so a bad request leaves the running loop alone, and checks ownership again once the old loop has stopped.
+
+Whatever flies a ship must be recorded in `executingGoals`, the job manager or the loop manager before its first `await`, with an `AbortController` that reaches its goal context: that record is all `forceReleaseAccount` (abort, combat entry, hazard retreat) can cancel. Remove it with `releaseExecutingGoal`, which leaves a replacement's entry alone; aborted work settles long after the account was handed to something else.
 
 #### Warp-scrambler holds (customs inspections)
 
@@ -590,7 +592,7 @@ smctl combat-mode <playerId> external   # Drive this ship's combat with your own
 smctl combat-mode <playerId> flee       # Revert to setpoint's built-in auto-flee
 ```
 
-Post-combat recovery (returning to a loop's normal working area) is a separate, existing per-loop option (`combatRecovery: "external" | "none"` in loop options) and applies independently of the combat-response mode above.
+Post-combat recovery (returning to a loop's normal working area) is a separate, existing per-loop option (`combatRecovery: "external" | "none"` in loop options) and applies independently of the combat-response mode above. While it flies the ship it is the account's executing goal (`combat-recovery`), so an abort or a second battle stops it (after a second battle it starts again), and it is skipped if other work already owns the ship.
 
 #### Raw Command (Game API Passthrough)
 
@@ -688,5 +690,7 @@ Request body fields:
 - `params` (object, optional) — action parameters (e.g., `{"id":"...", "quantity":5}`)
 
 The response contains `{ result, structuredContent }` (mutation responses also include `tick` and `command`).
+
+A failed call's body carries `error`, the game's `code` when there is one, and `outcome`: `"refused"` (the game said no), `"not_sent"` (it never left setpoint) or `"unknown"` (it timed out, or the connection dropped with the call in flight, so it may have run — check before resending). `src/server/raw-outcome.ts` classifies them; anything not positively known is `"unknown"`. `@setpoint/client` exposes both on `SetpointHttpError`.
 
 **Repeated storage views are answered once per tick.** The game refuses a `spacemolt_storage/view` repeated by one pilot within a tick (`read_repeat_limited`), and several processes can drive one account through this passthrough. `src/server/storage-view-sharing.ts` answers an identical view (the same params exactly) from the one in flight or the one finished earlier in the same observed tick, for at most 10s, and marks that response `shared: true`. Any change to the account's state cache, and any raw mutation on it, drops its views. There is deliberately no storage mirror: the game sends no push when storage changes, and faction storage also changes from other pilots, market fills and facility output, so a mirror could only be kept fresh by polling. There is no `notifications` field — live push events (chat, combat, etc.) arrive on the account's event stream, not on command responses, so `raw` cannot relay them.

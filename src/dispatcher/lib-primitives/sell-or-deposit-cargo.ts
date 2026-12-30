@@ -120,6 +120,7 @@ export class LibSellOrDepositCargo implements LibGoal {
 		let ticksUsed = 0;
 		let listedCount = 0;
 		let depositedCount = 0;
+		const refused: string[] = [];
 
 		// List sell orders in bulk batches (up to 50 item types per tick).
 		for (let i = 0; i < sellOrders.length; i += BULK_LIMIT) {
@@ -137,7 +138,7 @@ export class LibSellOrDepositCargo implements LibGoal {
 					price_each: o.price,
 				})),
 			});
-			listedCount += this.countSellResults(response.delta.details, log);
+			listedCount += this.countSellResults(response.delta.details, batch, refused, log);
 			ticksUsed++;
 		}
 
@@ -156,12 +157,18 @@ export class LibSellOrDepositCargo implements LibGoal {
 				})),
 				target: depositToFaction ? "faction" : "self",
 			});
-			depositedCount += this.countDepositResults(response.delta.details, target, log);
+			depositedCount += this.countDepositResults(response.delta.details, target, refused, log);
 			ticksUsed++;
 		}
 
 		if (ticksUsed === 0) {
 			return alreadySatisfied("Cargo is already empty");
+		}
+
+		// Nothing left the hold, so reporting success would send a full ship back
+		// out to mine nothing, for as long as the refusals last.
+		if (listedCount === 0 && depositedCount === 0) {
+			return failed(`No cargo could be sold or deposited: ${refused.join(", ")}`, ticksUsed);
 		}
 
 		const parts: string[] = [];
@@ -173,6 +180,9 @@ export class LibSellOrDepositCargo implements LibGoal {
 				`${depositedCount} deposited to ${depositToFaction ? "faction storage" : "storage"}`,
 			);
 		}
+		if (refused.length > 0) {
+			parts.push(`still aboard: ${refused.join(", ")}`);
+		}
 
 		return succeeded(`Processed cargo in ${ticksUsed} tick(s): ${parts.join(", ")}`, ticksUsed);
 	}
@@ -183,7 +193,12 @@ export class LibSellOrDepositCargo implements LibGoal {
 	 * failure: the game server escrows then returns the items when the player
 	 * can't afford the listing fee, so the order never actually exists.
 	 */
-	private countSellResults(details: unknown, logger: Logger): number {
+	private countSellResults(
+		details: unknown,
+		batch: ReadonlyArray<{ itemId: string }>,
+		refused: string[],
+		logger: Logger,
+	): number {
 		const bulk = details as BulkCreateSellResult | undefined;
 		if (!bulk?.results) {
 			// No structured per-item breakdown — assume the batch succeeded.
@@ -191,11 +206,14 @@ export class LibSellOrDepositCargo implements LibGoal {
 		}
 		let succeeded = 0;
 		for (const result of bulk.results) {
+			const itemId = batch[result.index]?.itemId ?? `order #${result.index}`;
 			if (!result.success) {
+				refused.push(`${itemId} (${result.error_code ?? result.error ?? "unknown"})`);
 				logger.warn(
 					`Bulk create sell order #${result.index} failed: ${result.error_code ?? "unknown"} — ${result.error ?? "no details"}`,
 				);
 			} else if (!result.order_id) {
+				refused.push(`${itemId} (no order created)`);
 				logger.warn(
 					`Bulk create sell order #${result.index} reported success but no order_id — order was not actually created (${result.message ?? "no details"})`,
 				);
@@ -212,7 +230,12 @@ export class LibSellOrDepositCargo implements LibGoal {
 	}
 
 	/** Count real successes in a bulk deposit result, logging any per-item failures. */
-	private countDepositResults(details: unknown, dest: string, logger: Logger): number {
+	private countDepositResults(
+		details: unknown,
+		dest: string,
+		refused: string[],
+		logger: Logger,
+	): number {
 		const bulk = details as BulkDepositResult | undefined;
 		if (!bulk?.results) {
 			// No structured per-item breakdown — assume the batch succeeded.
@@ -223,6 +246,7 @@ export class LibSellOrDepositCargo implements LibGoal {
 			if (result.success) {
 				succeeded++;
 			} else {
+				refused.push(`${result.item_id} (${result.error ?? result.message ?? "no details"})`);
 				logger.warn(
 					`Bulk deposit to ${dest} ${result.item_id} failed: ${result.error ?? result.message ?? "no details"}`,
 				);

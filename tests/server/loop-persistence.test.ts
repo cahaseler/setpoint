@@ -300,6 +300,46 @@ describe("loop-persistence", () => {
 			expect(started).toEqual(["player-roamer"]);
 		});
 
+		test("a job resumed after a restart stops when it is aborted", async () => {
+			let releaseUndock = (): void => {};
+			const account = new FakeLibManagedAccount({
+				playerId: "player-a",
+				username: "Alpha",
+				state: { location: { system_id: "sol", poi_id: "a", docked_at: "base" } } as never,
+				handlers: {
+					undock: () =>
+						new Promise((resolve) => {
+							releaseUndock = () => resolve({ command: "undock", tick: 0, delta: {} });
+						}),
+				},
+			});
+			const manager = makeFakeLibManager([account]);
+			const store = { getState: mock(() => null) } as unknown as StateStore;
+			const db = createMemoryDatabase();
+			const { jobId } = new JobManager(db).create("player-a", "prepare-at-station", {
+				systemId: "sol",
+				poiId: "b",
+				baseId: "base-b",
+			});
+			const jobManager = new JobManager(db); // the next daemon
+
+			await resumeConnectedAccounts(
+				manager,
+				store,
+				{ loopManager: new LoopManager(), jobManager },
+				tempDir,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			const sent = account.calls.length;
+			expect(sent).toBeGreaterThan(0);
+
+			expect(jobManager.abort(jobId)).toBe(true);
+			releaseUndock();
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(account.calls).toHaveLength(sent);
+			expect(jobManager.get(jobId)?.outcome).toBe("aborted");
+		});
+
 		test("does not throw when a connected account has no player_id yet", async () => {
 			const loopManager = new LoopManager();
 			const ghost = new FakeLibManagedAccount({ username: "Ghost" }); // no playerId

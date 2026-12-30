@@ -15,7 +15,10 @@ import { withAccountLogging } from "../accounts/log-subject.js";
  * Recovery runs whenever the detector confirms combat is over (any
  * `exited` transition — battle won, lost-but-survived, or successfully
  * fled), not gated on the flee strategy's own outcome: a fight can end for
- * reasons that have nothing to do with our own flee attempt.
+ * reasons that have nothing to do with our own flee attempt. It is skipped
+ * when something else already owns the ship, and while it runs it is the
+ * account's executing goal (`combat-recovery`), so nothing else is started on
+ * the ship and an abort or a second battle stops it.
  */
 
 import type { Routes } from "@setpoint/protocol";
@@ -25,7 +28,11 @@ import type { LibManagedAccount } from "../accounts/lib-types.js";
 import type { GoalResult } from "../dispatcher/goals.js";
 import { type LibGoalContext, makeLibGoalContext } from "../dispatcher/lib-goal-context.js";
 import type { AccountReleaseDeps } from "../server/account-release.js";
-import { forceReleaseAccount } from "../server/account-release.js";
+import {
+	type ExecutingGoalEntry,
+	forceReleaseAccount,
+	releaseExecutingGoal,
+} from "../server/account-release.js";
 import type { EventBuffer } from "../state/event-buffer.js";
 import { errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
@@ -48,6 +55,9 @@ import {
 import { type CombatResponseStrategy, FleeCombatStrategy } from "./combat-response.js";
 
 const log = createLogger("combat-reactor");
+
+/** The goal type recovery is registered under while it flies the ship. */
+const RECOVERY_GOAL_TYPE = "combat-recovery";
 
 const DEFAULT_EXIT_TIMEOUT_MS = 60_000;
 
@@ -90,6 +100,8 @@ interface TrackedAccount {
 	watchdog?: ReturnType<typeof setInterval> | undefined;
 	responseController?: AbortController | undefined;
 	interrupted?: InterruptedWork | undefined;
+	/** What the recovery now running was started for, so a battle that stops it can recover again. */
+	recovering?: InterruptedWork | undefined;
 }
 
 export class CombatReactor {
@@ -139,7 +151,9 @@ export class CombatReactor {
 	 * looks idle to every other "is it busy" check in the daemon.
 	 */
 	isInCombat(playerId: string): boolean {
-		return this.tracked.get(playerId)?.state.activeBattleId !== undefined;
+		// By phase, not battle id: `battle_joined` and `battle_damage` carry no
+		// id, so a ship can be fighting before one is known.
+		return this.tracked.get(playerId)?.state.phase === "in-combat";
 	}
 
 	stop(): void {
@@ -172,7 +186,7 @@ export class CombatReactor {
 				this.onEntered(playerId, tracked, transition.battleId);
 				return;
 			case "exited":
-				this.clearTimeout(tracked);
+				this.clearTimers(tracked);
 				tracked.responseController?.abort();
 				tracked.responseController = undefined;
 				void this.runRecovery(playerId, tracked);
@@ -183,7 +197,7 @@ export class CombatReactor {
 				// matched) — clear any busy bookkeeping so the account doesn't
 				// appear stuck, but skip recovery entirely (already at
 				// respawn_base; see combat-recovery.ts's module doc).
-				this.clearTimeout(tracked);
+				this.clearTimers(tracked);
 				tracked.responseController?.abort();
 				tracked.responseController = undefined;
 				tracked.interrupted = undefined;
@@ -199,11 +213,13 @@ export class CombatReactor {
 		const syncGoal = this.deps.executingGoals.get(playerId);
 		const runningJob = this.deps.jobManager.getRunningJob(playerId);
 
+		// A battle that stops a recovery still owes the ship that trip home.
+		const recovering = syncGoal?.goalType === RECOVERY_GOAL_TYPE ? tracked.recovering : undefined;
 		const interrupted: InterruptedWork = {
-			loopType: loopStatus?.running ? loopStatus.type : undefined,
+			loopType: loopStatus?.running ? loopStatus.type : recovering?.loopType,
 			loopOptions: loopStatus?.running
 				? (loopStatus.options as Record<string, unknown>)
-				: undefined,
+				: recovering?.loopOptions,
 			goalType: syncGoal?.goalType ?? runningJob?.goalType,
 		};
 		tracked.interrupted = interrupted;
@@ -269,10 +285,50 @@ export class CombatReactor {
 		const account = this.deps.manager.getByPlayerId(playerId);
 		if (!account) return;
 
+		// Work accepted during the fight (an external driver's goal, say) owns
+		// the ship now; flying it home as well would put two drivers on it.
+		const owner =
+			this.deps.executingGoals.get(playerId)?.goalType ??
+			this.deps.jobManager.getRunningJob(playerId)?.goalType ??
+			(this.deps.loopManager.getStatus(playerId)?.running ? "loop" : undefined);
+		if (owner !== undefined) {
+			log.info(`[${playerId}] combat recovery skipped: ${owner} is already running on the ship`);
+			return;
+		}
+
+		// Registered before the first await, so nothing can slip onto the ship.
+		const controller = new AbortController();
+		let settle = (): void => {};
+		const entry: ExecutingGoalEntry = {
+			goalType: RECOVERY_GOAL_TYPE,
+			startedAt: new Date().toISOString(),
+			controller,
+			progress: { goalType: RECOVERY_GOAL_TYPE, completedSteps: [], remainingSteps: [] },
+			promise: new Promise<void>((resolve) => {
+				settle = resolve;
+			}),
+		};
+		this.deps.executingGoals.set(playerId, entry);
+		tracked.recovering = interrupted;
+		try {
+			await this.flyHome(playerId, account, interrupted, controller.signal);
+		} finally {
+			settle();
+			if (tracked.recovering === interrupted) tracked.recovering = undefined;
+			releaseExecutingGoal(this.deps.executingGoals, playerId, entry);
+		}
+	}
+
+	private async flyHome(
+		playerId: string,
+		account: LibManagedAccount,
+		interrupted: InterruptedWork,
+		signal: AbortSignal,
+	): Promise<void> {
 		const proximity =
 			interrupted.loopType === "hauling" ? await this.fetchProximity(account) : undefined;
 		const target = resolveRecoveryTarget(interrupted.loopType, interrupted.loopOptions, proximity);
-		if (!target) return;
+		if (!target || signal.aborted) return;
 
 		this.deps.combatEventsStore.record(playerId, {
 			receivedAt: new Date().toISOString(),
@@ -284,7 +340,7 @@ export class CombatReactor {
 			// Fly the interrupted loop's own routes home, if it had any — recovery is
 			// exactly when a ship is somewhere its usual route does not start.
 			const routes = interrupted.loopOptions?.["routes"] as Routes | undefined;
-			const ctx = makeLibGoalContext(() => this.mustResolveAccount(playerId), undefined, {
+			const ctx = makeLibGoalContext(() => this.mustResolveAccount(playerId), signal, {
 				routeFor: (targetSystemId) => routes?.[targetSystemId],
 			});
 			const result = await withAccountLogging(
@@ -328,11 +384,14 @@ export class CombatReactor {
 	}
 
 	private rearmTimeout(playerId: string, tracked: TrackedAccount): void {
-		this.clearTimeout(tracked);
+		// The exit timer only. The external watchdog runs for the whole battle
+		// and must survive every update, or a dead driver is never noticed.
+		if (tracked.timer) clearTimeout(tracked.timer);
 		tracked.timer = setTimeout(() => this.checkTimeout(playerId), this.exitTimeoutMs);
 	}
 
-	private clearTimeout(tracked: TrackedAccount): void {
+	/** Clear the exit timer and the external watchdog: the battle is over for this ship. */
+	private clearTimers(tracked: TrackedAccount): void {
 		if (tracked.timer) {
 			clearTimeout(tracked.timer);
 			tracked.timer = undefined;
@@ -372,7 +431,7 @@ export class CombatReactor {
 		tracked.watchdog = setInterval(
 			() => {
 				const current = this.tracked.get(playerId);
-				if (!current || current.state.activeBattleId === undefined) {
+				if (!current || current.state.phase !== "in-combat") {
 					if (current) this.clearWatchdog(current);
 					heartbeats.clear(playerId);
 					return;

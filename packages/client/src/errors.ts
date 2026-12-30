@@ -1,8 +1,16 @@
 /** Typed error classes for `@setpoint/client`. */
 
+import type { RawFailureOutcome } from "@setpoint/protocol";
+
 /** Shape of the JSON body returned alongside a non-2xx response, when parseable. */
 export interface SetpointHttpErrorBody {
 	error?: string;
+	/** The game's or setpoint's error code, when there is one. */
+	code?: string;
+	/** Seconds to wait before retrying, on a 503. */
+	retry_after?: number;
+	/** On a failed raw call: whether it was refused, never sent, or may have run. */
+	outcome?: RawFailureOutcome;
 }
 
 /** Thrown for any non-2xx HTTP response other than 410 (see `DeprecatedGoalError`). */
@@ -13,6 +21,16 @@ export class SetpointHttpError extends Error {
 	) {
 		super(body.error ?? `Request failed with status ${status}`);
 		this.name = "SetpointHttpError";
+	}
+
+	/** The game's or setpoint's error code, when there is one. */
+	get code(): string | undefined {
+		return this.body.code;
+	}
+
+	/** On a failed raw call: whether it was refused, never sent, or may have run. */
+	get outcome(): RawFailureOutcome | undefined {
+		return this.body.outcome;
 	}
 }
 

@@ -37,6 +37,20 @@ export interface AccountReleaseDeps {
 	configDir: string;
 }
 
+/**
+ * Drop an account's executing-goal entry, but only if it is still this one. A
+ * force release frees the account at once while the old work is still
+ * unwinding; by the time that settles, the entry may belong to its
+ * replacement, which must stay recorded as busy.
+ */
+export function releaseExecutingGoal(
+	executingGoals: Map<string, ExecutingGoalEntry>,
+	playerId: string,
+	entry: ExecutingGoalEntry,
+): void {
+	if (executingGoals.get(playerId) === entry) executingGoals.delete(playerId);
+}
+
 export function forceReleaseAccount(deps: AccountReleaseDeps, playerId: string): void {
 	const loopStatus = deps.loopManager.getStatus(playerId);
 	const syncGoal = deps.executingGoals.get(playerId);

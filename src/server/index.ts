@@ -265,6 +265,7 @@ function route(
 					error: "setpoint is handing over to a new release; retry in a few seconds",
 					code: "handover",
 					retry_after: 5,
+					outcome: "not_sent",
 				}),
 				{ status: 503, headers: { "Content-Type": "application/json", "Retry-After": "5" } },
 			);

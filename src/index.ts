@@ -22,13 +22,11 @@ import { GameCallGate } from "./accounts/game-call-gate.js";
 import { parseLibConfig } from "./accounts/lib-config.js";
 import { LibAccountManager } from "./accounts/lib-manager.js";
 import { type LibManagedAccount, playerId as playerIdOf } from "./accounts/lib-types.js";
-import { withAccountLogging } from "./accounts/log-subject.js";
 import { CombatHeartbeatStore } from "./combat/combat-heartbeat.js";
 import { CombatModeStore } from "./combat/combat-mode-store.js";
 import { CombatReactor } from "./combat/combat-reactor.js";
 import { HazardModeStore } from "./combat/hazard-mode-store.js";
 import { HazardReactor } from "./combat/hazard-reactor.js";
-import { makeLibGoalContext } from "./dispatcher/lib-goal-context.js";
 import {
 	bindWithRetry,
 	findIncumbent,
@@ -38,6 +36,7 @@ import {
 } from "./lifecycle/handover.js";
 import { Lifecycle } from "./lifecycle/lifecycle.js";
 import type { ExecutingGoalEntry } from "./server/account-release.js";
+import { startGoalJob } from "./server/goal-job.js";
 import { createGoal } from "./server/goal-registry.js";
 import { startServer } from "./server/index.js";
 import type { JobManager } from "./server/job-manager.js";
@@ -657,22 +656,23 @@ async function resumeJobsForAccount(
 		}
 
 		jobManager.requeue(job.jobId);
-		// Resolve fresh from the manager on every access rather than closing over
-		// `account` — a resumed job can outlive the connection it was resumed on.
-		const goalCtx = makeLibGoalContext(() => {
-			const live = manager.getByPlayerId(playerId);
-			if (!live) {
-				throw new Error(`Account ${playerId} is no longer connected`);
-			}
-			return live;
+		startGoalJob(jobManager, {
+			jobId: job.jobId,
+			playerId,
+			goalType: job.goalType,
+			goalOptions: job.goalOptions as Record<string, unknown>,
+			goal,
+			// Resolve fresh from the manager on every access rather than closing over
+			// `account` — a resumed job can outlive the connection it was resumed on.
+			resolveLive: () => {
+				const live = manager.getByPlayerId(playerId);
+				if (!live) {
+					throw new Error(`Account ${playerId} is no longer connected`);
+				}
+				return live;
+			},
+			refreshFirst: false,
 		});
-
-		withAccountLogging(
-			() => goalCtx.account as LibManagedAccount,
-			() => goal.execute(goalCtx),
-		)
-			.then((result) => jobManager.complete(job.jobId, result))
-			.catch((err: unknown) => jobManager.fail(job.jobId, errorMessage(err)));
 
 		log.info(`[${playerId}] Resumed async job ${job.jobId} (${job.goalType})`);
 	}
