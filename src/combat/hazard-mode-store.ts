@@ -61,12 +61,23 @@ export class HazardModeStore {
 
 	/** Load all persisted hazard settings from disk. */
 	static async load(configDir: string): Promise<HazardModeStore> {
+		return new HazardModeStore(await HazardModeStore.read(configDir), configDir);
+	}
+
+	/** Replace what is in memory with what is on disk, where another daemon may have written since. */
+	async reload(): Promise<void> {
+		const entries = await HazardModeStore.read(this.configDir);
+		this.settings.clear();
+		for (const [playerId, setting] of entries) this.settings.set(playerId, setting);
+	}
+
+	private static async read(configDir: string): Promise<Array<[string, HazardSetting]>> {
 		const dir = join(configDir, "hazard-modes");
 		let filenames: string[];
 		try {
 			filenames = await readdir(dir);
 		} catch {
-			return new HazardModeStore([], configDir);
+			return [];
 		}
 
 		const entries: Array<[string, HazardSetting]> = [];
@@ -87,7 +98,7 @@ export class HazardModeStore {
 		if (entries.length > 0) {
 			log.info(`Loaded ${entries.length} persisted hazard mode override(s)`);
 		}
-		return new HazardModeStore(entries, configDir);
+		return entries;
 	}
 
 	/** The account's hazard setting, or the default (`"retreat"`) if never set. */

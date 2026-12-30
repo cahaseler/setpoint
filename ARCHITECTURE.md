@@ -295,10 +295,10 @@ The API access path is layered so each level has a single responsibility:
 
 The HTTP server binds to loopback (`127.0.0.1`) by default because it has no
 authentication; `SM_HOST` can override the bind interface on a trusted host. Sync
-goal requests have their per-request deadline disabled, but Bun's server-level
-idle timeout (capped at 255s) still applies — long-running goals should be
-submitted to the async endpoint, which returns a `job_id` immediately and runs the
-goal in the background (tracked in the `jobs` table and resumable after a restart).
+goal requests have their deadline disabled, but a dropped connection still aborts
+the goal. Long-running goals should be submitted to the async endpoint, which
+returns a `job_id` immediately and runs the goal in the background (tracked in the
+`jobs` table and resumable after a restart).
 
 The CLI, **`smctl`** ([`src/cli/`](./src/cli/)), is a thin HTTP wrapper. Each
 command maps to one daemon endpoint: `src/cli/commands.ts` dispatches to
@@ -397,7 +397,7 @@ lock, retry, or timeout issue.
 | Loop `retryDelayMs` | 30s | `src/dispatcher/lib-loops.ts` | Delay before retrying a failed loop iteration. `@spacemolt/lib` already retries `rate_limited` mutations beneath the command layer, so a `runLibLoop` retry only fires for a genuine goal failure, never a rate-limit response. |
 | Loop `maxConsecutiveFailures` | 10 | `src/dispatcher/lib-loops.ts` | Consecutive iteration failures before a loop stops. |
 | `DaemonClient.requestTimeoutMs` | 30s default; unbounded (no timeout) for sync goals, `raw`, `accounts register`, `accounts remove`, and forced `abort` | `src/cli/client.ts` (default), `GAME_API_TIMEOUT_MS` in `src/cli/commands.ts` (per-command override) | CLI per-request timeout. |
-| Server `idleTimeout` | 255s | `src/server/index.ts` | Bun server-level idle timeout; long goals must use the async endpoint. |
+| Server `idleTimeout` | 255s | `src/server/index.ts` | Bun server-level idle timeout. Routes that can take longer lift it per request. |
 
 A "slow" mutation response (≈1 minute wall clock) is usually a command queued
 behind a ship in transit — `@spacemolt/lib` hides the two-phase mutation

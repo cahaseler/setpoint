@@ -652,3 +652,48 @@ describe("help commands", () => {
 		expect(text).toContain("storageTarget");
 	});
 });
+
+describe("smctl arguments and exit codes", () => {
+	const sentParams = async (args: string[], json?: unknown): Promise<unknown> => {
+		const { ctx, client } = makeCtx(undefined, json);
+		await dispatch(ctx, ["raw", "p1", ...args]);
+		return (client.post.mock.calls[0]?.[1] as { params: unknown }).params;
+	};
+
+	test("raw values are only converted when nothing is lost", async () => {
+		expect(
+			await sentParams([
+				"x",
+				"n=10",
+				"f=1.5",
+				"on=true",
+				"name=007",
+				"id=12e45",
+				"long=12345678901234567890",
+			]),
+		).toEqual({ n: 10, f: 1.5, on: true, name: "007", id: "12e45", long: "12345678901234567890" });
+	});
+
+	test("raw takes its params from --json, with arguments on top", async () => {
+		expect(await sentParams(["buy", "quantity=2"], { id: "iron", quantity: 1 })).toEqual({
+			id: "iron",
+			quantity: 2,
+		});
+	});
+
+	test("raw refuses a second bare value rather than dropping the first", async () => {
+		const { ctx } = makeCtx();
+		await expect(dispatch(ctx, ["raw", "p1", "sell", "iron_ore", "10"])).rejects.toThrow(
+			"usage_error",
+		);
+	});
+
+	test("a goal that threw is a server error, though it came with a 200", async () => {
+		const threw = makeCtx({ status: 200, data: { error: "boom" } }, { type: "scan" });
+		await dispatch(threw.ctx, ["goal", "p1"]);
+		expect(threw.output.lastFromStatus?.status).toBe(500);
+		const refused = makeCtx({ status: 200, data: { success: false } }, { type: "scan" });
+		await dispatch(refused.ctx, ["goal", "p1"]);
+		expect(refused.output.lastFromStatus?.status).toBe(200);
+	});
+});

@@ -564,9 +564,16 @@ async function handleGoal(ctx: CommandContext, args: string[]): Promise<void> {
 	} else {
 		// Sync goals block until the goal completes (multi-tick travel, mining runs, etc.).
 		const path = `/accounts/${encodeURIComponent(playerId)}/goal`;
-		await sendAndOutput(ctx, () =>
-			ctx.client.post(path, ctx.jsonBody, { requestTimeoutMs: GAME_API_TIMEOUT_MS }),
-		);
+		await sendAndOutput(ctx, async () => {
+			const response = await ctx.client.post(path, ctx.jsonBody, {
+				requestTimeoutMs: GAME_API_TIMEOUT_MS,
+			});
+			// The daemon sends its 200 before the goal runs, so a goal that threw
+			// arrives as an error inside a successful response.
+			const body = response.data as { error?: unknown; success?: unknown } | null;
+			const threw = body?.error !== undefined && body.success === undefined;
+			return threw && response.status === 200 ? { ...response, status: 500 } : response;
+		});
 	}
 }
 
@@ -576,15 +583,15 @@ async function handleJobStatus(ctx: CommandContext, args: string[]): Promise<voi
 }
 
 /**
- * Coerce a raw CLI arg value to a number when it looks numeric, matching the
- * old spacemolt CLI's `key=value` parsing behavior. Non-numeric strings pass
- * through unchanged.
+ * Coerce a raw CLI arg to the number or boolean it spells. Only when that reads
+ * back exactly as typed: `007`, a long digit id or `12e45` would come out as
+ * something else, so they stay strings.
  */
-function coerceRawValue(value: string): string | number {
-	if (value.length > 0 && !Number.isNaN(Number(value))) {
-		return Number(value);
-	}
-	return value;
+function coerceRawValue(value: string): string | number | boolean {
+	if (value === "true") return true;
+	if (value === "false") return false;
+	const asNumber = Number(value);
+	return Number.isFinite(asNumber) && String(asNumber) === value ? asNumber : value;
 }
 
 async function handleRaw(ctx: CommandContext, args: string[]): Promise<void> {
@@ -596,12 +603,23 @@ async function handleRaw(ctx: CommandContext, args: string[]): Promise<void> {
 	}
 
 	const action = cliArgs[0] as string;
-	const params: Record<string, unknown> = {};
+	const json = ctx.jsonBody;
+	if (json !== undefined && (typeof json !== "object" || json === null || Array.isArray(json))) {
+		return ctx.output.usageError("--json for raw must be a JSON object of params");
+	}
+	const params: Record<string, unknown> = { ...json };
+	let bareValue: string | undefined;
 	for (const arg of cliArgs.slice(1)) {
 		const eqIndex = arg.indexOf("=");
 		if (eqIndex === -1) {
 			// Bare positional — the old spacemolt CLI treated this as the target id
 			// (e.g. `travel sol_asteroid_belt`).
+			if (bareValue !== undefined) {
+				return ctx.output.usageError(
+					`Only one bare value is taken, as the id, but got "${bareValue}" and "${arg}". Name the others: key=value`,
+				);
+			}
+			bareValue = arg;
 			params["id"] = coerceRawValue(arg);
 		} else {
 			const key = arg.slice(0, eqIndex);
@@ -701,8 +719,9 @@ function getGoalHelpText(): string {
 		"  ensure-repaired       (no options)",
 		"",
 		"Cargo & Market:",
-		"  sell-or-deposit-cargo (no options) — sell all cargo, deposit unsold",
-		"  ensure-empty-cargo    (no options)",
+		"  sell-or-deposit-cargo depositTarget? (personal|faction), skipMarket?, listPrice?, listPrices?",
+		"                        Sells what current buyers want, deposits the rest",
+		"  ensure-empty-cargo    depositTarget? (personal|faction)",
 		"  jettison-cargo        itemId (string), quantity (number)",
 		"  load-from-storage     itemId (string), maxQuantity? (number)",
 		"  buy-items             items: [{itemId, maxPrice, maxQuantity?}]",
@@ -727,7 +746,7 @@ function getGoalHelpText(): string {
 		"",
 		"Ship Modules:",
 		"  install-mod           moduleId (string)",
-		"  uninstall-mod         moduleId (string)",
+		"  uninstall-mod         moduleId (string) — the installed module's own id, not its type",
 		"",
 		"Scanning:",
 		"  scan                  (no options)",
@@ -743,9 +762,17 @@ function getGoalHelpText(): string {
 		"  mining-run               systemId, beltPoiId, fullThreshold?, maxAttempts?",
 		"  enhanced-mining-run      systemId, beltPoiId, junkItemIds: string[], fullThreshold?, maxAttempts?, maxJettisonRounds?",
 		"  mine-with-jettison       junkItemIds: string[], fullThreshold?, maxAttempts?, maxJettisonRounds?",
-		"  ensure-loadout           systemId, poiId, baseId, modules: string[], ammo?: {weapon_type_id: ammo_item_id}, uninstalledStorage?: (personal|faction|cargo)",
+		"  ensure-loadout           systemId, poiId, baseId, modules: string[], uninstalledStorage?: (personal|faction|cargo), phase?: (strip|fit|both)",
 		"  ensure-marketbook        targetOrders [{itemId, side, quantity, price}], priceTolerance? (number), cancelUnmatched? (boolean)",
-		"  fuel-rescue              systemId, poiId, targetUsername — travel to POI, confirm player is there, refuel them",
+		"  fuel-rescue              systemId, poiId, targetUsername — travel to POI, refuel the player there",
+		"  transfer-storage-to-faction  (no options) — move all personal storage here to the faction",
+		"",
+		"Combat readiness:",
+		"  ensure-magazines         policy? (always|half), ammo?: {module_id or weapon type_id: ammo_item_id}",
+		"  reload-weapon            moduleId, ammoItemId?",
+		"",
+		"Other goal types: ensure-cargo, ensure-hull, open-battle, transfer-storage,",
+		"ensure-credits-from-faction. Their options are in packages/protocol/src/goals.ts.",
 	].join("\n");
 }
 
@@ -805,15 +832,14 @@ function getMiningHelpText(): string {
 		"  maxJettisonRounds   Max jettison passes per iteration (number, default: 3)",
 		"",
 		"Cargo / mining tuning:",
-		"  fullThreshold       Fraction of cargo capacity to consider 'full' (0-1, default: 0.95)",
-		"  maxAttempts         Max mine attempts per fill (number, default: 50)",
+		"  fullThreshold       Fraction of cargo capacity to consider 'full' (0-1, default: 1.0)",
+		"  maxAttempts         Max mine attempts per fill (number, default: 200)",
 		"",
 		"What to do with cargo at the station:",
-		"  repair              Repair ship hull at the sell station each iteration (boolean, default: false)",
-		'  depositTarget       Where unsold cargo goes: "personal" | "faction" (default: sell only)',
-		"                      Items with active buy orders are always sold first.",
-		"                      Items with no buyer are deposited to the specified storage.",
-		"                      Omit to jettison unsold items instead of depositing.",
+		"  repair              Repair ship hull at the sell station each iteration (boolean, default: true)",
+		'  depositTarget       Where unsold cargo goes: "personal" | "faction" (default: personal)',
+		"                      Items are sold first, as many units as the best buyers want.",
+		"                      What is left is deposited to the specified storage.",
 		"  skipMarket          Skip market check and deposit all cargo without selling (boolean, default: false).",
 		"                      Use with depositTarget to route all cargo to storage each run.",
 		"                      Useful when you want to accumulate items rather than sell them.",
@@ -831,6 +857,10 @@ function getMiningHelpText(): string {
 		"                      if credits are below minCredits before buying fuel.",
 		"  minCredits          Credit balance threshold (number, default: 1000).",
 		"                      Only used when cashSource is set.",
+		"",
+		"Fuel:",
+		"  minFuelReserve      Fuel to keep beyond the estimated round trip (number, default: 0).",
+		"                      The ship refuels first, or stays docked, rather than leave without it.",
 		"",
 		"Depleted resource handling:",
 		"  retryOnDepleted     Retry indefinitely when resources are depleted (boolean, optional).",
@@ -889,7 +919,7 @@ function getTradingHelpText(): string {
 		"  items[].itemId           Item to trade (string, required)",
 		"  items[].maxBuyPrice      Max price to buy at (number, required)",
 		"  items[].minSellPrice     Min price to sell at (number, required)",
-		"  items[].maxQuantity      Max quantity per trip (number, optional)",
+		"  items[].maxQuantity      Max quantity per trip, counting what is aboard (number, optional)",
 		"  refuel                   Refuel at each station (boolean, default: true)",
 		"  minFuelReserve           Fuel buffer beyond each leg's estimated cost (number, default: 0)",
 		"                           A leg fails before departing unless the ship would arrive with",
@@ -923,6 +953,7 @@ function getHaulingHelpText(): string {
 		"",
 		"Source types:  personal-storage, faction-storage, market",
 		"Dest types:    personal-storage, faction-storage, gift, market",
+		'Only "market" sells anything. The others keep or give away the whole load.',
 		"",
 		"Source options:",
 		"  source.systemId          System (string, required)",
@@ -940,7 +971,8 @@ function getHaulingHelpText(): string {
 		"  destination.type               Dest type (string, required)",
 		"  destination.targetPlayer       Target for gift type (string, required if gift)",
 		"  destination.items[].itemId     Item to sell (string, for market type)",
-		"  destination.items[].minPrice   Min sell price (number, for market type)",
+		"  destination.items[].minPrice   Min sell price (number, for market type). Without it the item",
+		"                                 sells to current buyers and the rest goes to personal storage.",
 		"  refuel                         Refuel at each station (boolean, default: true)",
 		"  minFuelReserve                 Fuel buffer beyond each leg's estimated cost (number, default: 0)",
 		"                                 A leg fails before departing unless the ship would arrive with",
@@ -990,14 +1022,13 @@ function getStorageTransferHelpText(): string {
 		"Docks at a station, transfers all personal storage items to faction storage,",
 		"then repeats. The loop terminates automatically when personal storage is empty.",
 		"",
-		"Credits in personal storage are also transferred by default (withdraw to wallet,",
-		"then deposit to faction storage).",
+		"The pilot's credits are moved to the faction treasury too, once, unless excluded.",
 		"",
 		"Options:",
 		"  systemId        System containing the station (string, required)",
 		"  stationPoiId    POI ID of the station (string, required)",
 		"  baseId          Base ID to dock at (string, required)",
-		"  refuel          Refuel after docking (boolean, default: false)",
+		"  refuel          Refuel after docking (boolean, default: true)",
 		"                  Uses faction storage credits to fund refueling if needed.",
 		"  excludeCredits  Skip transferring credits to faction storage (boolean, default: false)",
 		"  maxIterations   Stop after N iterations (number, optional)",
@@ -1069,11 +1100,12 @@ function getSalvageHelpText(): string {
 		"  sellBaseId        Base ID to dock at for selling (string, required)",
 		"  fullThreshold     Cargo fill fraction to stop looting (number 0-1, default: 1.0)",
 		"  maxAttempts       Max loot calls per run (number, default: 200)",
-		"  repair            Repair ship hull at sell station each iteration (boolean, default: false)",
+		"  repair            Repair ship hull at sell station each iteration (boolean, default: true)",
 		"  depositTarget     Where to deposit unsold items: personal|faction (default: personal)",
 		"  skipMarket        Deposit all cargo without selling (boolean, default: false)",
 		'  cashSource        Set to "faction" to withdraw credits from faction treasury if low (string, optional)',
 		"  minCredits        Min credit balance before withdrawing from faction (number, optional)",
+		"  minFuelReserve    Fuel to keep beyond the estimated round trip (number, default: 0)",
 		"  maxIterations     Stop after N iterations (number, optional)",
 		"",
 		"Example:",
@@ -1093,8 +1125,8 @@ function getFuelRescueHelpText(): string {
 	return [
 		"Fuel Rescue Goal",
 		"",
-		"Travels to a POI, confirms the target player is present via get_nearby,",
-		"then delivers fuel to them. Fails immediately if the target is not found.",
+		"Travels to a POI, then delivers fuel to the target player there.",
+		"Fails if the game cannot find the player at that POI.",
 		"",
 		"Options:",
 		"  systemId        System containing the rescue POI (string, required)",
@@ -1135,6 +1167,9 @@ function getGuardHelpText(): string {
 		'  cashSource         Set to "faction" to withdraw credits from faction treasury if low (string, optional)',
 		"  minCredits         Min credit balance before withdrawing from faction (number, optional)",
 		"  repairThreshold    Return home to repair below this hull % (number, default: 100)",
+		"  fuelThreshold      Return home to refuel below this fuel % (number, default: 0, never)",
+		'  engagement         "auto" keeps attacking; "external" opens the fight and leaves it to your',
+		"                     own combat driver (string, default: auto)",
 		"  maxIterations      Stop after N iterations (number, optional)",
 		"",
 		"Example:",
@@ -1203,7 +1238,7 @@ function getTowSalvageHelpText(): string {
 		"Required options:",
 		"  mode            Wreck-finding strategy: fixed (string, required)",
 		"                  fixed — tow from a specific wreck field POI",
-		"  disposition     What to do with the empty husk: scrap | sell (string, required)",
+		"  disposition     What to do with the empty husk: scrap | sell (string, default: scrap)",
 		"  yardSystemId    System containing the salvage yard (string, required)",
 		"  yardPoiId       POI ID of the salvage yard (string, required)",
 		"  yardBaseId      Base ID to dock at in the yard (string, required)",

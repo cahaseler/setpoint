@@ -154,3 +154,25 @@ describe("MarketSubscriptionKeeper", () => {
 		expect(account.marketSubscribed).toBe(true);
 	});
 });
+
+test("a ship that docks elsewhere while a subscribe is pending is subscribed there too", async () => {
+	const account = new FakeMarketAccount();
+	let finish = (): void => {};
+	const original = account.subscribeMarket.bind(account);
+	account.subscribeMarket = async () => {
+		account.subscribeMarket = original;
+		await new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+	};
+	const keeper = new MarketSubscriptionKeeper();
+	account.dock("a");
+	const acquired = keeper.acquire("p1", account);
+	account.undock();
+	account.dock("b");
+	keeper.resubscribeIfDropped("p1", account);
+	finish();
+	await acquired;
+	await new Promise((resolve) => setTimeout(resolve, 1));
+	expect(account.market("b")).toBeDefined();
+});

@@ -118,6 +118,7 @@ async function main(): Promise<void> {
 
 	// Project every lib state change into SQLite, then log the changed sections.
 	const projectOnChange = makeProjectingOnStateChange(projector);
+	let server: ReturnType<typeof startServer> | undefined;
 	const onStateChange = (
 		playerId: string,
 		changed: StateSection[],
@@ -125,7 +126,9 @@ async function main(): Promise<void> {
 	): void => {
 		// In standby the incumbent still owns the mirror and the log; writing both
 		// from two processes for the length of the overlap only doubles them.
-		if (lifecycle.phase === "standby") return;
+		// It ends when this process starts serving, not at READY: from then on the
+		// mirror and the streams are its own to keep current.
+		if (lifecycle.phase === "standby" && server === undefined) return;
 		projectOnChange(playerId, changed, account);
 		// A move silently voids the account's observation watch server-side. Only
 		// accounts with a live event-stream subscriber are affected; the keeper
@@ -245,11 +248,8 @@ async function main(): Promise<void> {
 	// lib's then-default of 8 retries (~8 minutes worst case), requiring a
 	// manual reconnect. Set to a large-but-bounded budget (~3+ hours worst
 	// case at the 60s backoff cap) rather than Number.POSITIVE_INFINITY (the
-	// lib's own default as of @spacemolt/lib 7.x) — SpacemoltClient's remove()
-	// doesn't cancel an in-flight reconnect retry for that id, so an account
-	// removed in the narrow window it's actively retrying would keep retrying
-	// in the background; a large bound self-resolves that instead of running
-	// forever. Terminal closes (session_replaced, auth_timeout) are unaffected
+	// lib's own default as of @spacemolt/lib 7.x), so an account the game will
+	// never take back is eventually given up on. Terminal closes (session_replaced, auth_timeout) are unaffected
 	// — the client never retries those regardless of this budget.
 	const client = new SpacemoltClient({
 		clerkApiKey: libConfig.clerkApiKey,
@@ -282,7 +282,6 @@ async function main(): Promise<void> {
 	// standby successor must not double the incumbent's traffic.
 	let driftSweep: DriftSweep | undefined;
 	let jobPruner: { stop: () => void } | undefined;
-	let server: ReturnType<typeof startServer> | undefined;
 	let standbyControl: ReturnType<typeof Bun.serve> | undefined;
 
 	/**
@@ -397,13 +396,17 @@ async function main(): Promise<void> {
 		// connects, not after the whole fleet does.
 		const started = await activate();
 		log.info("Connecting accounts in the background...");
-		connectAccounts(manager, store, started, CONFIG_DIR)
-			.then(() => {
-				lifecycle.enterActive(manager.size);
-				// Run one drift sweep pass as soon as the fleet is connected, instead
-				// of waiting up to a full interval for the first scheduled pass.
-				void driftSweep?.runOnce();
-			})
+		let ready = false;
+		const becomeReady = (): void => {
+			if (ready) return;
+			ready = true;
+			lifecycle.enterActive(manager.size);
+			// Run one drift sweep pass as soon as the fleet is connected, instead
+			// of waiting up to a full interval for the first scheduled pass.
+			void driftSweep?.runOnce();
+		};
+		connectAccounts(manager, store, started, CONFIG_DIR, { onStalled: becomeReady })
+			.then(becomeReady)
 			.catch((err) => {
 				log.error(`Background account connection failed: ${errorMessage(err)}`);
 			});
@@ -419,10 +422,35 @@ async function main(): Promise<void> {
 		...lifecycle.status(),
 		accounts: manager.size,
 	}));
+	// Set at the cutover, for accounts that only connect after it.
+	const resumeRef: { current: ((account: LibManagedAccount) => void) | undefined } = {
+		current: undefined,
+	};
+	let connectDone = false;
+	let markStalled = (): void => {};
+	const stalled = new Promise<void>((resolve) => {
+		markStalled = resolve;
+	});
+	const connecting = connectAccounts(manager, store, undefined, CONFIG_DIR, {
+		onStalled: () => markStalled(),
+		onAccountReady: (account) => resumeRef.current?.(account),
+	}).finally(() => {
+		connectDone = true;
+	});
 	try {
-		await connectAccounts(manager, store, undefined, CONFIG_DIR);
+		await Promise.race([connecting, stalled]);
 	} catch (err) {
 		log.error(`Standby connect failed: ${errorMessage(err)} — the incumbent keeps serving`);
+		void shutdown();
+		return;
+	}
+	connecting.catch((err: unknown) => {
+		log.error(`Connecting the remaining accounts failed: ${errorMessage(err)}`);
+	});
+	const current = await findIncumbent(API_PORT);
+	const refusal = standbyShortfall(manager.size, current?.accounts);
+	if (refusal !== undefined) {
+		log.error(`Not taking over: ${refusal}. The incumbent keeps serving.`);
 		void shutdown();
 		return;
 	}
@@ -430,6 +458,10 @@ async function main(): Promise<void> {
 	await takeOverFrom(API_PORT, incumbent);
 	standbyControl.stop(true);
 	standbyControl = undefined;
+
+	// The incumbent went on accepting settings and new accounts while this
+	// process connected, so what was read at startup may be out of date.
+	await Promise.all([combatModeStore.reload(), hazardModeStore.reload()]);
 
 	// The incumbent may have queued a command for the next tick just before it
 	// stopped, and until that has run the game refuses any other mutation on
@@ -442,15 +474,18 @@ async function main(): Promise<void> {
 		const reread = new Promise<void>((resolve) => releaseReread.set(playerId, resolve));
 		gameCallGate.holdAfterHandover(playerId, account, reread);
 	}
+	// Until its own loop or job is running again, new work is turned away.
+	lifecycle.awaitResume(releaseReread.keys());
 
 	const started = await activate();
+	const resumer = await makeResumer(manager, store, started, CONFIG_DIR);
+	const resumeLate = (account: LibManagedAccount): void => resumer.resume(account);
+	resumeRef.current = resumeLate;
 	// Standby's caches took the server's pushes but not the results of commands
 	// the incumbent sent, so a ship the incumbent moved can still be cached
-	// where it was. Re-read every account before anything acts on that state.
-	// Sequential, like the drift sweep, to avoid a fleet-wide burst; each
-	// account's hold lifts as soon as its own re-read is in.
-	log.info(`Re-reading ${releaseReread.size} account(s) after the handover`);
-	for (const account of manager.getAll()) {
+	// where it was. Re-read every account before anything acts on that state,
+	// and resume each as soon as its own re-read is in.
+	const takeUp = async (account: LibManagedAccount): Promise<void> => {
 		const playerId = playerIdOf(account);
 		try {
 			await account.refresh();
@@ -459,12 +494,67 @@ async function main(): Promise<void> {
 		} finally {
 			releaseReread.get(playerId)?.();
 		}
-	}
-	for (const release of releaseReread.values()) release();
+		projectOnChange(playerId, [...STATE_SECTIONS], account);
+		observationSubscriptions.resubscribeIfDropped(playerId, account);
+		marketSubscriptions.resubscribeIfDropped(playerId, account);
+		resumer.resume(account);
+		lifecycle.resumed(playerId);
+	};
+	const held = manager.getAll();
+	log.info(`Re-reading ${held.length} account(s) after the handover`);
+	// A read waits minutes for an account that is reconnecting, so those are
+	// left to finish in their own time rather than holding up the rest.
+	const up = held.filter((account) => account.authenticated !== false);
+	for (const account of held) if (!up.includes(account)) void takeUp(account);
+	await forEachLimited(up, REREAD_CONCURRENCY, takeUp);
 	log.info("Handover re-read complete");
-	await resumeConnectedAccounts(manager, store, started, CONFIG_DIR);
-	projectAll(manager, projectOnChange);
 	lifecycle.enterActive(manager.size);
+
+	// Accounts added to the allowlist while this process was connecting, and
+	// any it could not connect then.
+	const known = new Set(libConfig.filter?.usernames?.map((name) => name.toLowerCase()) ?? []);
+	const wanted = parseLibConfig(process.env, await readDispatcherConfig()).filter?.usernames ?? [];
+	for (const username of wanted) {
+		if (manager.getByUsername(username) !== undefined) continue;
+		// Still being retried by the fleet connect.
+		if (!connectDone && known.has(username.toLowerCase())) continue;
+		try {
+			resumeLate(await manager.connectOne(username));
+			log.info(`[${username}] Connected after the handover`);
+		} catch (err) {
+			log.warn(`[${username}] Not connected after the handover: ${errorMessage(err)}`);
+		}
+	}
+	await connecting.catch(() => {});
+	resumer.finish();
+}
+
+/** How many accounts are re-read at once after a handover. */
+const REREAD_CONCURRENCY = 8;
+
+/** Run `work` over `items`, at most `limit` at a time. */
+async function forEachLimited<T>(
+	items: readonly T[],
+	limit: number,
+	work: (item: T) => Promise<void>,
+): Promise<void> {
+	const queue = [...items];
+	const worker = async (): Promise<void> => {
+		for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item);
+	};
+	await Promise.all(Array.from({ length: limit }, worker));
+}
+
+/**
+ * Why a standby holding `held` accounts should not replace an incumbent serving
+ * `serving`, or undefined if it may. A few accounts can always be unreachable,
+ * but a standby missing much of the fleet has something wrong with it, and
+ * taking over would stop every ship it lacks.
+ */
+export function standbyShortfall(held: number, serving: number | undefined): string | undefined {
+	if (serving === undefined || serving === 0) return undefined;
+	if (held > 0 && serving - held <= Math.max(3, serving * 0.1)) return undefined;
+	return `standby holds ${held} account(s) and the incumbent serves ${serving}`;
 }
 
 type LoopConfigEntry = Awaited<ReturnType<typeof LoopManager.loadLoopConfigs>>[number];
@@ -486,7 +576,19 @@ export interface ConnectRetryOptions {
 	initialDelayMs?: number;
 	maxDelayMs?: number;
 	sleep?: (ms: number) => Promise<void>;
+	/**
+	 * Called once if no further account has connected for `stallMs` while some
+	 * are still being tried. The lib retries a refused account for hours, and
+	 * one such account must not keep the rest of the fleet waiting.
+	 */
+	onStalled?: () => void;
+	stallMs?: number;
+	/** Called for every account as it connects, resumed or not. */
+	onAccountReady?: (account: LibManagedAccount) => void;
 }
+
+/** Longer than the lib's 65s pause between connect batches, so a pause is not taken for a stall. */
+const CONNECT_STALL_MS = 180_000;
 
 export async function connectAccounts(
 	manager: LibAccountManager,
@@ -497,6 +599,9 @@ export async function connectAccounts(
 		initialDelayMs = 15_000,
 		maxDelayMs = 300_000,
 		sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+		onStalled,
+		stallMs = CONNECT_STALL_MS,
+		onAccountReady: onReady,
 	}: ConnectRetryOptions = {},
 ): Promise<void> {
 	// No server means standby: connect, but resume nothing — the incumbent is
@@ -505,9 +610,19 @@ export async function connectAccounts(
 	const resumer = server ? await makeResumer(manager, store, server, configDir) : undefined;
 
 	let connectedCount = 0;
+	let stallTimer: ReturnType<typeof setTimeout> | undefined;
 	const onAccountReady = (account: LibManagedAccount): void => {
 		connectedCount++;
 		resumer?.resume(account);
+		onReady?.(account);
+		if (onStalled === undefined) return;
+		clearTimeout(stallTimer);
+		stallTimer = setTimeout(() => {
+			log.warn(
+				`No account has connected for ${Math.round(stallMs / 1000)}s; going on with ${connectedCount} while the rest are retried`,
+			);
+			onStalled();
+		}, stallMs);
 	};
 
 	// The fleet-wide connect starts by listing owned accounts over HTTP, and that
@@ -523,13 +638,17 @@ export async function connectAccounts(
 			await manager.connect(onAccountReady);
 			break;
 		} catch (err) {
-			if (connectedCount > 0) throw err;
+			if (connectedCount > 0) {
+				clearTimeout(stallTimer);
+				throw err;
+			}
 			log.warn(
 				`Fleet connect failed before any account connected (${errorMessage(err)}); retrying in ${Math.round(delayMs / 1000)}s`,
 			);
 			await sleep(delayMs);
 		}
 	}
+	clearTimeout(stallTimer);
 
 	if (connectedCount === 0) {
 		log.warn("No accounts connected at startup. The server is up; add accounts via the API.");
@@ -586,26 +705,15 @@ async function makeResumer(
 				resumeLoopConfig(server.loopManager, manager, loopConfig);
 			}
 		},
-		// Any remaining config's account never connected, so nothing resumed it.
+		// What is left belongs to accounts that never connected.
 		finish: () => {
 			for (const config of pendingLoopConfigs.values()) {
 				log.warn(`[${config.playerId}] Account not connected, skipping loop resume`);
 			}
+			const stranded = server.jobManager.failStranded();
+			if (stranded > 0) log.warn(`Failed ${stranded} job(s) whose accounts did not connect`);
 		},
 	};
-}
-
-/**
- * Write every account's full state to the SQLite mirror. A successor skips
- * projection in standby, so at cutover the mirror is refreshed in one pass.
- */
-function projectAll(
-	manager: LibAccountManager,
-	project: (playerId: string, changed: StateSection[], account: LibManagedAccount) => void,
-): void {
-	for (const account of manager.getAll()) {
-		if (account.player?.id) project(playerIdOf(account), [...STATE_SECTIONS], account);
-	}
 }
 
 /** Log a one-line summary of an account's state as soon as it connects. */

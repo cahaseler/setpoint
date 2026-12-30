@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { ConnectionClosedError } from "@spacemolt/lib";
 import type { WebSocketLike } from "@spacemolt/lib";
 import { GameCallGate, ipBlockDurationMs } from "../../src/accounts/game-call-gate.js";
+import { runAbortable } from "../../src/util/aborted-work.js";
 
 const BLOCK_MESSAGE =
 	"Your IP has been temporarily blocked due to excessive rate limit violations. Try again in 120 seconds.";
@@ -237,7 +238,7 @@ describe("GameCallGate", () => {
 		expect(a.calls).toEqual(["retry"]);
 	});
 
-	test("an account still authenticating, not yet installed, is held by an IP block only", async () => {
+	test("a login goes out at once, even during an IP block", async () => {
 		const clock = fakeClock();
 		const gate = new GameCallGate(clock);
 		const fresh = fakeAccount(gate, "Newcomer");
@@ -248,8 +249,48 @@ describe("GameCallGate", () => {
 		const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
 		gate.noteFailure(new Error(BLOCK_MESSAGE));
 		warnSpy.mockRestore();
-		await fresh.sendFrame("spacemolt_auth", "login");
+		// Its socket is open and the game is waiting: holding it loses the account.
+		await fresh.sendFrame("spacemolt_auth", "login_token");
+		expect(clock.slept).toEqual([]);
+		await fresh.sendFrame("spacemolt", "get_status");
 		expect(clock.slept).toEqual([125_000]);
+	});
+
+	describe("work aborted while its command waits", () => {
+		test("a command held for a reconnect is not sent once its goal is aborted", async () => {
+			let connected = false;
+			const controller = new AbortController();
+			const gate = new GameCallGate({
+				sleep: () => {
+					controller.abort();
+					connected = true;
+					return Promise.resolve();
+				},
+			});
+			const account = Object.assign(fakeAccount(gate, "Alpha"), {});
+			Object.defineProperty(account, "authenticated", { get: () => connected });
+			gate.install("p1", account);
+
+			const sent = runAbortable(controller.signal, () => account.mutate());
+			await expect(sent).rejects.toThrow("aborted");
+			expect(account.calls).toEqual([]);
+			// Commands that belong to no goal are unaffected.
+			await account.mutate();
+			expect(account.calls).toEqual(["mutate"]);
+		});
+
+		test("a command held by a rate limit is dropped when its goal is aborted", async () => {
+			// Never wakes: only the abort can end the hold.
+			const gate = new GameCallGate({ now: () => 0, sleep: () => new Promise<void>(() => {}) });
+			const account = fakeAccount(gate, "Alpha");
+			gate.install("p1", account);
+			gate.noteRateLimited("p1", 40_000);
+			const controller = new AbortController();
+			const sent = runAbortable(controller.signal, () => account.sendFrame("spacemolt", "jump"));
+			controller.abort();
+			await expect(sent).rejects.toThrow("aborted");
+			expect(account.calls).toEqual([]);
+		});
 	});
 
 	test("a held frame is dropped, not sent, when the lib aborts its socket", async () => {

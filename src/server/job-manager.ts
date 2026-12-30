@@ -20,8 +20,33 @@ export const ABORTED_BY_USER = "Aborted by user";
  * per connected account. Anything else — a fleet operation, a batch — cannot
  * be reconstructed that way, so it must be failed on restart rather than left
  * `pending` for a poller that will wait for ever.
+ *
+ * A goal is resumed by running it again from the start, which is harmless for
+ * one that describes a state to reach. The types in `NOT_REPEATABLE` move an
+ * amount instead, so a second run would send a second gift or place a second
+ * order. A new goal type of that kind belongs in the list.
  */
-const RESUMABLE_TYPES: readonly string[] = getGoalTypes();
+const NOT_REPEATABLE: ReadonlySet<string> = new Set([
+	"gift-to-player",
+	"create-buy-order",
+	"create-sell-order",
+	"buy-items",
+	"buy-at-station",
+	"jettison-cargo",
+	"use-item",
+	"deposit-to-faction-storage",
+	"withdraw-from-faction-storage",
+	"transfer-storage",
+	"open-battle",
+]);
+
+const RESUMABLE_TYPES: readonly string[] = getGoalTypes().filter(
+	(type) => !NOT_REPEATABLE.has(type),
+);
+
+/** What an interrupted job that may not be repeated is failed with. */
+export const OUTCOME_UNKNOWN =
+	"setpoint restarted while this ran, so it may or may not have gone through. Check before submitting it again.";
 
 interface JobRow {
 	job_id: string;
@@ -84,6 +109,8 @@ export class JobManager {
 		{ controller: AbortController; progress: ProgressRef; promise: Promise<unknown> }
 	>();
 
+	private suspended = false;
+
 	constructor(db: Database) {
 		this.db = db;
 		this.markOrphanedJobs();
@@ -105,6 +132,11 @@ export class JobManager {
 			 WHERE status = 'running' AND goal_options IS NOT NULL AND goal_type IN (${RESUMABLE_TYPES.map(() => "?").join(", ")})`,
 			[now, ...RESUMABLE_TYPES],
 		);
+		this.db.run(
+			`UPDATE jobs SET status = 'failed', completed_at = ?, error = ?
+			 WHERE status = 'running' AND goal_type IN (${[...NOT_REPEATABLE].map(() => "?").join(", ")})`,
+			[now, OUTCOME_UNKNOWN, ...NOT_REPEATABLE],
+		);
 		// Everything else terminates now, saying what actually happened rather
 		// than leaving a caller to poll a row nothing will ever advance.
 		this.db.run(
@@ -112,6 +144,39 @@ export class JobManager {
 			 WHERE status = 'running'`,
 			[now, "Daemon restarted before job completed"],
 		);
+	}
+
+	/**
+	 * Stop every running job for a shutdown, resolving once they have settled.
+	 * One that can be resumed keeps its "running" row unless it still manages to
+	 * succeed, which is what makes the next daemon run it again. The rest record
+	 * how they ended.
+	 */
+	async suspend(): Promise<void> {
+		this.suspended = true;
+		const executions = [...this.jobExecution.values()];
+		for (const { controller } of executions) controller.abort();
+		await Promise.all(executions.map(({ promise }) => promise.catch(() => {})));
+	}
+
+	/** Whether an unsuccessful end should be left for the next daemon to redo. */
+	private leftForResume(jobId: string): boolean {
+		return this.suspended && RESUMABLE_TYPES.includes(this.get(jobId)?.goalType ?? "");
+	}
+
+	/**
+	 * Fail the jobs still waiting to be resumed, because their accounts never
+	 * connected. Left pending they would never end for whoever polls them, and
+	 * would run at some restart much later. Returns how many there were.
+	 */
+	failStranded(): number {
+		return this.db.run(
+			`UPDATE jobs SET status = 'failed', completed_at = ?, error = ? WHERE status = 'pending'`,
+			[
+				new Date().toISOString(),
+				"The account was not connected after setpoint restarted, so the job was not resumed",
+			],
+		).changes;
 	}
 
 	/**
@@ -184,7 +249,16 @@ export class JobManager {
 	 */
 	abort(jobId: string): boolean {
 		const execution = this.jobExecution.get(jobId);
-		if (execution === undefined) return false;
+		if (execution === undefined) {
+			// Interrupted by a restart and not resumed yet: cancel the resumption.
+			return (
+				this.db.run(
+					`UPDATE jobs SET status = 'failed', completed_at = ?, error = ?
+					 WHERE job_id = ? AND status = 'pending'`,
+					[new Date().toISOString(), ABORTED_BY_USER, jobId],
+				).changes > 0
+			);
+		}
 		execution.controller.abort();
 		this.fail(jobId, ABORTED_BY_USER);
 		this.jobExecution.delete(jobId);
@@ -210,6 +284,7 @@ export class JobManager {
 	 * to "completed / succeeded" minutes later and report success.
 	 */
 	complete(jobId: string, result: GoalResult): void {
+		if (!result.success && this.leftForResume(jobId)) return;
 		this.db.run(
 			`UPDATE jobs SET status = 'completed', completed_at = ?, result = ?
 			 WHERE job_id = ? AND status = 'running'`,
@@ -221,6 +296,7 @@ export class JobManager {
 
 	/** Mark a job failed. Same terminal-state guard as `complete`. */
 	fail(jobId: string, error: string): void {
+		if (this.leftForResume(jobId)) return;
 		this.db.run(
 			`UPDATE jobs SET status = 'failed', completed_at = ?, error = ?
 			 WHERE job_id = ? AND status = 'running'`,

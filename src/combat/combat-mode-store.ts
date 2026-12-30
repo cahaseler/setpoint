@@ -38,12 +38,23 @@ export class CombatModeStore {
 
 	/** Load all persisted combat-mode overrides from disk. */
 	static async load(configDir: string): Promise<CombatModeStore> {
+		return new CombatModeStore(await CombatModeStore.read(configDir), configDir);
+	}
+
+	/** Replace what is in memory with what is on disk, where another daemon may have written since. */
+	async reload(): Promise<void> {
+		const entries = await CombatModeStore.read(this.configDir);
+		this.modes.clear();
+		for (const [playerId, mode] of entries) this.modes.set(playerId, mode);
+	}
+
+	private static async read(configDir: string): Promise<Array<[string, CombatMode]>> {
 		const dir = join(configDir, "combat-modes");
 		let filenames: string[];
 		try {
 			filenames = await readdir(dir);
 		} catch {
-			return new CombatModeStore([], configDir);
+			return [];
 		}
 
 		const entries: Array<[string, CombatMode]> = [];
@@ -65,7 +76,7 @@ export class CombatModeStore {
 		if (entries.length > 0) {
 			log.info(`Loaded ${entries.length} persisted combat mode override(s)`);
 		}
-		return new CombatModeStore(entries, configDir);
+		return entries;
 	}
 
 	/** The account's combat mode, or the default (`"flee"`) if never overridden. */

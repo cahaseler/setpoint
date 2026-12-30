@@ -163,6 +163,8 @@ export interface AccountClientLike {
 	connectOwned(opts: {
 		filter?: (p: ClerkPlayer) => boolean;
 		onConnect?: (account: LibManagedAccount) => void;
+		/** An account that failed to connect for good. The call itself only skips it. */
+		onError?: (id: string, error: unknown) => void;
 	}): Promise<LibManagedAccount[]>;
 	/** Connect one stored account by store-key/username. Requires creds already in the lib's credential store. */
 	connect(id: string): Promise<LibManagedAccount>;

@@ -8,6 +8,7 @@ import {
 	EXIT_USAGE_ERROR,
 	type OutputStreams,
 	createOutput,
+	writeAllSync,
 } from "../../src/cli/output.js";
 
 function createMockStreams(): OutputStreams & {
@@ -168,5 +169,28 @@ describe("CliOutput", () => {
 		}
 
 		expect(streams.exitCode).toBe(EXIT_SERVER_ERROR);
+	});
+});
+
+describe("writeAllSync", () => {
+	test("keeps writing until a slow reader has taken everything", () => {
+		const text = "x".repeat(100_000);
+		let got = "";
+		let calls = 0;
+		writeAllSync(1, text, (_fd, bytes) => {
+			if (++calls % 2 === 0) throw Object.assign(new Error("full"), { code: "EAGAIN" });
+			const taken = Math.min(bytes.length, 30_000);
+			got += Buffer.from(bytes.subarray(0, taken)).toString();
+			return taken;
+		});
+		expect(got).toBe(text);
+	});
+
+	test("a large document survives a pipe", async () => {
+		const script = `import { createOutput } from "./src/cli/output.ts"; createOutput().ok("y".repeat(3_000_000));`;
+		const child = Bun.spawn(["sh", "-c", `bun -e '${script}' | (sleep 0.2; wc -c)`], {
+			stdout: "pipe",
+		});
+		expect(Number(await new Response(child.stdout).text())).toBe(3_000_003);
 	});
 });

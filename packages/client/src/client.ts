@@ -27,6 +27,16 @@ export interface HealthStatus {
 	uptime: number;
 	startedAt: string;
 	accounts: number;
+	/** Where the daemon is in its life. Absent from a daemon older than handovers. */
+	lifecycle?: DaemonLifecycle;
+}
+
+/** The daemon's lifecycle state, as reported on `GET /health`. */
+export interface DaemonLifecycle {
+	phase: "starting" | "standby" | "active" | "draining" | "stopping";
+	pid: number;
+	release?: string;
+	restartPending?: { at: string; reason: string };
 }
 
 /** A single account's dashboard entry, as returned by `GET /dashboard/data` (`handleDashboardData`). */
@@ -110,13 +120,22 @@ export class SetpointClient {
 			const controller = timeoutMs ? new AbortController() : undefined;
 			const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
 			try {
-				const fetchInit = controller ? { ...init, signal: controller.signal } : init;
-				const response = await fetch(url, fetchInit);
+				const response = await fetch(url, {
+					...init,
+					// Bun gives up on a quiet request by itself after about five
+					// minutes. The deadline here is the caller's to set.
+					timeout: false,
+					...(controller ? { signal: controller.signal } : {}),
+				} as RequestInit);
 
 				let data: unknown;
 				try {
 					data = await response.json();
-				} catch {
+				} catch (err) {
+					// An error status says enough without its body. A success whose
+					// body never arrived is an answer that was lost: a sync goal
+					// sends its 200 before it runs.
+					if (response.ok) throw err;
 					data = {};
 				}
 
@@ -135,7 +154,7 @@ export class SetpointClient {
 				}
 				// Timeout: the server IS running but didn't respond in time.
 				// Report this accurately and do not retry.
-				if (err instanceof Error && err.name === "AbortError") {
+				if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
 					throw new TimeoutError(this.baseUrl, timeoutMs ?? 0, path);
 				}
 				// Connection error: server may not be running. Retry.

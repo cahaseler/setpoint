@@ -214,3 +214,21 @@ describe("ObservationSubscriptionKeeper", () => {
 		expect(account.calls).toEqual([]);
 	});
 });
+
+test("a sweep asked for while a plain subscribe is pending still starts", async () => {
+	const calls: boolean[] = [];
+	const account = {
+		observationSubscribed: false,
+		observationActiveScan: false,
+		async subscribeObservation(activeScan = false): Promise<void> {
+			calls.push(activeScan);
+			await new Promise((resolve) => setTimeout(resolve, 1));
+			account.observationSubscribed = true;
+			account.observationActiveScan = activeScan;
+		},
+	};
+	const keeper = new ObservationSubscriptionKeeper();
+	await Promise.all([keeper.acquire("p1", account, false), keeper.acquire("p1", account, true)]);
+	expect(calls).toEqual([false, true]);
+	expect(account.observationActiveScan).toBe(true);
+});

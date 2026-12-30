@@ -20,6 +20,7 @@ import type { StateStore } from "../state/store.js";
 import { errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
 import type { ExecutingGoalEntry } from "./account-release.js";
+import { EventStreams } from "./event-stream.js";
 import {
 	type HandlerContext,
 	handleAbortAccount,
@@ -161,6 +162,9 @@ export interface DispatcherServer {
 
 export const SHUTDOWN_GRACE_MS = 10_000;
 
+/** Work setpoint starts by itself, which no successor picks up again. */
+const UNRESUMED_WORK: ReadonlySet<string> = new Set(["hazard-retreat", "combat-recovery"]);
+
 /**
  * Wait for `work` up to `ms`, then stop waiting regardless. Returns whether
  * the deadline was hit before `work` settled. `work` itself is never
@@ -229,6 +233,31 @@ export async function stopGracefully(
 	await stopServerWithGracePeriod(server, graceMs);
 }
 
+/** Routes that start, change or stop a ship's work. */
+const RESUME_GATED =
+	/\/(goal|goal\/async|loop|abort|fleet|fleet\/async|fleet\/move|fleet\/move\/async)$/;
+
+/** Whether an account's work from before a handover has yet to be resumed. */
+function awaitsResume(ctx: HandlerContext, idOrName: string | undefined): boolean {
+	if (idOrName === undefined) return false;
+	const account = ctx.manager.getByPlayerId(idOrName) ?? ctx.manager.getByUsername(idOrName);
+	const playerId = account?.player?.id;
+	return playerId !== undefined && ctx.lifecycle.isAwaitingResume(playerId);
+}
+
+/** The answer to a request that arrived mid-handover: nothing was done, try again shortly. */
+function handoverResponse(): Response {
+	return new Response(
+		JSON.stringify({
+			error: "setpoint is handing over to a new release; retry in a few seconds",
+			code: "handover",
+			retry_after: 5,
+			outcome: "not_sent",
+		}),
+		{ status: 503, headers: { "Content-Type": "application/json", "Retry-After": "5" } },
+	);
+}
+
 /** A Bun route table: path pattern → HTTP method → handler. */
 type RouteTable = Record<
 	string,
@@ -243,9 +272,9 @@ type RouteTable = Record<
  *
  * Also lifts the per-request deadline for requests that can legitimately block
  * on a tick-based game mutation or hold an SSE stream open — matching the
- * CLI's own `GAME_API_TIMEOUT_MS=0` treatment of the same routes. This does
- * not extend past the server-level 255s idleTimeout; use `--async` goals for
- * work longer than that.
+ * CLI's own `GAME_API_TIMEOUT_MS=0` treatment of the same routes. The
+ * override wins over the server-level idleTimeout. `--async` is still the
+ * better way to run long work: it survives a dropped connection.
  */
 function route(
 	handler: RouteHandler<HandlerContext>,
@@ -259,16 +288,10 @@ function route(
 		log.info(`${req.method} ${pathname}`);
 		// Handing over to a successor: nothing new may start on a ship it is about
 		// to take over. The cutover takes seconds, so callers simply retry.
-		if (ctx.lifecycle.refusesRequest(req.method, pathname)) {
-			return new Response(
-				JSON.stringify({
-					error: "setpoint is handing over to a new release; retry in a few seconds",
-					code: "handover",
-					retry_after: 5,
-					outcome: "not_sent",
-				}),
-				{ status: 503, headers: { "Content-Type": "application/json", "Retry-After": "5" } },
-			);
+		if (ctx.lifecycle.refusesRequest(req.method, pathname)) return handoverResponse();
+		if (req.method !== "GET" && RESUME_GATED.test(pathname)) {
+			const target = req.params as Record<string, string>;
+			if (awaitsResume(ctx, target["playerId"])) return handoverResponse();
 		}
 		try {
 			return await handler(req, req.params as Record<string, string>, ctx);
@@ -386,17 +409,19 @@ export function startServer(options: ServerOptions): DispatcherServer {
 	const host = resolveBindHost();
 	const loopManager = new LoopManager();
 	loopManager.setConfigDir(options.configDir);
-	const jobManager = new JobManager(options.db);
+	const eventStreams = new EventStreams();
+	const executingGoals = options.executingGoals ?? new Map<string, ExecutingGoalEntry>();
 
-	const ctx: HandlerContext = {
+	// The job manager is filled in once the port is bound, below. No request
+	// can arrive in between: nothing here yields.
+	const ctx = {
 		manager: options.manager,
 		store: options.store,
 		loopManager,
-		jobManager,
 		client: options.client,
 		configDir: options.configDir,
 		startedAt: new Date().toISOString(),
-		executingGoals: options.executingGoals ?? new Map(),
+		executingGoals,
 		claimedAccounts: options.claimedAccounts ?? new Set(),
 		craftingEventsStore: options.craftingEventsStore,
 		combatEventsStore: options.combatEventsStore,
@@ -408,10 +433,11 @@ export function startServer(options: ServerOptions): DispatcherServer {
 		gameCallGate: options.gameCallGate,
 		hazardModeStore: options.hazardModeStore,
 		lifecycle: options.lifecycle,
+		eventStreams,
 		combatModeStore: options.combatModeStore,
 		combatHeartbeats: options.combatHeartbeats,
 		isInCombat: options.isInCombat,
-	};
+	} as HandlerContext;
 
 	const server = Bun.serve({
 		hostname: host,
@@ -422,13 +448,17 @@ export function startServer(options: ServerOptions): DispatcherServer {
 		// connection, terminating smctl with SIGTERM (exit 143).
 		// 255 is the max allowed value (4.25 minutes).
 		//
-		// NOTE: server.timeout(req, 0) only disables the per-request deadline;
-		// it does NOT override the server-level idleTimeout. Requests longer than
-		// ~4 minutes WILL drop the sync connection. Use --async goals for those.
+		// The routes that can take longer lift it with server.timeout(req, 0).
 		idleTimeout: 255,
 		routes: buildRoutes(ctx),
 		fetch: () => errorResponse("Not found", 404),
 	});
+
+	// Only now that this process owns the port: building the job manager
+	// rewrites every job another daemon has running, so a second daemon that
+	// cannot bind must fail before it gets here.
+	const jobManager = new JobManager(options.db);
+	ctx.jobManager = jobManager;
 
 	const actualPort = server.port ?? port;
 	log.info(`Server listening on http://${host}:${actualPort}`);
@@ -438,7 +468,29 @@ export function startServer(options: ServerOptions): DispatcherServer {
 		loopManager,
 		jobManager,
 		stop: async () => {
-			await stopGracefully(loopManager, server, SHUTDOWN_GRACE_MS);
+			await stopGracefully(
+				{
+					// A hazard retreat or combat recovery is not persisted, so the
+					// ship is given the chance to reach safety before the process ends.
+					stopAll: () =>
+						Promise.all([
+							loopManager.stopAll(),
+							jobManager.suspend(),
+							...[...executingGoals.values()]
+								.filter((entry) => UNRESUMED_WORK.has(entry.goalType))
+								.map((entry) => entry.promise.catch(() => {})),
+						]).then(() => {}),
+				},
+				{
+					// Streams never end by themselves, and the port is already closed
+					// to new callers while the server waits for them.
+					stop: () => {
+						eventStreams.closeAll();
+						return server.stop();
+					},
+				},
+				SHUTDOWN_GRACE_MS,
+			);
 			log.info("Server stopped");
 		},
 	};

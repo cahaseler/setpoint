@@ -23,7 +23,7 @@ import type {
 	ReconcileResult,
 	V2GameState,
 } from "@setpoint/protocol";
-import type { GetSystemResponse } from "@spacemolt/lib";
+import type { GetBattleLogResponse, GetSystemResponse } from "@spacemolt/lib";
 import type { SetpointClient } from "./client.js";
 import { GoalFailedError, SetpointHttpError } from "./errors.js";
 import { type WaitForJobOptions, waitForJob } from "./jobs.js";
@@ -535,6 +535,13 @@ export class AccountPirateRadioApi {
 	}
 }
 
+/** One event on a battle-log stream (`GET /accounts/:id/battle-log/events`). */
+export type BattleLogEvent =
+	| { type: "open"; battleId: string | null; sinceTick: number }
+	| { type: "tick"; battleId: string; entry: GetBattleLogResponse["entries"][number] }
+	| { type: "ended"; reason: string; battleId?: string }
+	| { type: "error"; message: string };
+
 /**
  * Combat-response mode API scoped to a single account. Mirrors the daemon's
  * `GET|PATCH /accounts/:id/combat-mode` routes (`src/server/handlers.ts`).
@@ -566,15 +573,20 @@ export class AccountCombatModeApi {
 	 * polls per tick. The log carries absolute hull, shield, zone, stance and
 	 * target for every participant, so one stream describes the whole fight.
 	 *
-	 * Pass `sinceTick` to resume after a reconnect instead of replaying.
+	 * Pass `sinceTick` to resume after a reconnect instead of replaying. The
+	 * stream ends by itself when the battle is over: consume it with
+	 * `for await (const event of account.combatMode.battleLog())`.
 	 */
-	battleLog(options: { battleId?: string; sinceTick?: number } = {}): EventSource {
+	battleLog(
+		options: { battleId?: string; sinceTick?: number; signal?: AbortSignal } = {},
+	): AsyncGenerator<BattleLogEvent, void, void> {
 		const params = new URLSearchParams();
 		if (options.battleId !== undefined) params.set("battleId", options.battleId);
 		if (options.sinceTick !== undefined) params.set("sinceTick", String(options.sinceTick));
 		const query = params.size > 0 ? `?${params.toString()}` : "";
-		return new EventSource(
+		return streamEvents<BattleLogEvent>(
 			`${this.client.baseUrl}/accounts/${encodeURIComponent(this.id)}/battle-log/events${query}`,
+			options.signal !== undefined ? { signal: options.signal } : undefined,
 		);
 	}
 

@@ -9,6 +9,7 @@ import { GameCallGate } from "../../src/accounts/game-call-gate.js";
 import type { CombatModeStore } from "../../src/combat/combat-mode-store.js";
 import type { HazardModeStore } from "../../src/combat/hazard-mode-store.js";
 import { Lifecycle } from "../../src/lifecycle/lifecycle.js";
+import { EventStreams } from "../../src/server/event-stream.js";
 import type { HandlerContext } from "../../src/server/handlers.js";
 import { errorResponse } from "../../src/server/http.js";
 import { buildRoutes } from "../../src/server/index.js";
@@ -129,6 +130,7 @@ describe("Server integration", () => {
 			gameCallGate: new GameCallGate(),
 			hazardModeStore: { get: () => ({ mode: "retreat" }) } as unknown as HazardModeStore,
 			lifecycle: new Lifecycle(),
+			eventStreams: new EventStreams(),
 			combatModeStore: { get: () => "flee" } as unknown as CombatModeStore,
 		};
 		serverCtx = ctx;
@@ -400,6 +402,25 @@ describe("Server integration", () => {
 			body: JSON.stringify({ members: [] }),
 		});
 		expect(res.status).toBe(404);
+	});
+
+	test("work for a ship not yet resumed after a handover is turned away", async () => {
+		serverCtx.lifecycle.awaitResume(["p2"]);
+		const send = (method: string, path: string) =>
+			fetch(`${base}/accounts/${path}`, { method, body: method === "GET" ? null : "{}" });
+		for (const [method, path] of [
+			["POST", "p2/goal/async"],
+			["POST", "SecondPilot/loop"],
+			["DELETE", "p2/abort"],
+		] as const) {
+			const res = await send(method, path);
+			expect(res.status).toBe(503);
+			expect(res.headers.get("Retry-After")).toBe("5");
+		}
+		expect((await send("GET", "p2/loop")).status).toBe(200);
+		expect((await send("DELETE", "p3/abort")).status).toBe(200);
+		serverCtx.lifecycle.resumed("p2");
+		expect((await send("DELETE", "p2/abort")).status).toBe(200);
 	});
 
 	test("POST /goals/batch is wired and keys results by player id", async () => {

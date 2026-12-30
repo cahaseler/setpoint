@@ -23,6 +23,8 @@ const log = createLogger("handover");
 /** A setpoint already serving on the API port. `pid` is unknown for one that predates handover. */
 export interface Incumbent {
 	pid: number | undefined;
+	/** How many accounts it serves, if it says. */
+	accounts?: number | undefined;
 }
 
 /** The git commit the code runs from, for the lifecycle notices. Undefined outside a checkout. */
@@ -46,8 +48,8 @@ export async function findIncumbent(
 			signal: AbortSignal.timeout(3000),
 		});
 		if (!res.ok) return undefined;
-		const body = (await res.json()) as { lifecycle?: LifecycleStatus };
-		return { pid: body.lifecycle?.pid };
+		const body = (await res.json()) as { lifecycle?: LifecycleStatus; accounts?: number };
+		return { pid: body.lifecycle?.pid, accounts: body.accounts };
 	} catch {
 		return undefined;
 	}
@@ -136,8 +138,9 @@ export async function takeOverFrom(
 					continue;
 				}
 			} catch {
-				// The port went quiet between checks — the incumbent is already gone.
-				asked = true;
+				// Either the incumbent is gone, which the check below finds out, or
+				// it was only slow to answer and has to be asked again: if it never
+				// heard, waiting for it to leave would wait for ever.
 			}
 		}
 		const stillServing = (await findIncumbent(port, fetchImpl)) !== undefined;

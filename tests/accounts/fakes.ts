@@ -55,7 +55,8 @@ export class FakeAccount implements LibManagedAccount {
 	>();
 	private readonly anyHandlers = new Set<(frame: RawFrame) => void>();
 	constructor(
-		private readonly playerId: string,
+		/** Settable: an account whose first state read failed has none until a later one works. */
+		public playerId: string,
 		readonly id: string,
 		initialState: DeepPartial<GameState> = {},
 	) {
@@ -208,6 +209,8 @@ export class FakeClient implements AccountClientLike {
 	lastFilter?: ((p: ClerkPlayer) => boolean) | undefined;
 	/** Number of times listOwnedPlayers() has been called — for TTL-cache tests. */
 	listOwnedPlayersCallCount = 0;
+	/** Usernames whose connect fails for good, and why. */
+	readonly connectFailures = new Map<string, Error>();
 	private connected = new Map<string, FakeAccount>();
 	private readonly connectedListeners = new Set<(account: LibManagedAccount) => void>();
 	private readonly reconnectedListeners = new Set<(account: LibManagedAccount) => void>();
@@ -221,6 +224,7 @@ export class FakeClient implements AccountClientLike {
 	connectOwned(opts: {
 		filter?: (p: ClerkPlayer) => boolean;
 		onConnect?: (account: LibManagedAccount) => void;
+		onError?: (id: string, error: unknown) => void;
 	}): Promise<LibManagedAccount[]> {
 		this.lastFilter = opts.filter;
 		const selected = opts.filter ? this.players.filter(opts.filter) : this.players;
@@ -231,6 +235,11 @@ export class FakeClient implements AccountClientLike {
 		// connected by an earlier call.
 		const justConnected: LibManagedAccount[] = [];
 		for (const player of selected) {
+			const failure = this.connectFailures.get(player.username);
+			if (failure) {
+				opts.onError?.(player.username, failure);
+				continue;
+			}
 			const acct = this.accountsByUsername.get(player.username);
 			if (acct) {
 				this.connected.set(player.username, acct);

@@ -12,6 +12,7 @@ export interface FleetAccessDeps {
 	executingGoals: Map<string, { goalType: string }>;
 	claimedAccounts: Set<string>;
 	isInCombat?: ((playerId: string) => boolean) | undefined;
+	lifecycle?: { isAwaitingResume(playerId: string): boolean } | undefined;
 }
 
 interface ResolvedAccount {
@@ -61,6 +62,8 @@ export function makeFleetAccess(deps: FleetAccessDeps): FleetAccess {
 
 		busyReason: (playerId) => {
 			if (deps.isInCombat?.(playerId) === true) return "in_combat";
+			// Its loop or job from before the handover is about to start again.
+			if (deps.lifecycle?.isAwaitingResume(playerId) === true) return "busy:handover";
 
 			const loop = deps.loopManager.getStatus(playerId);
 			if (loop?.running === true) return `busy:loop:${loop.type}`;

@@ -15,6 +15,8 @@
  *   and should reconnect.
  * - `READY` — this process is serving every account and has resumed loops and
  *   jobs. Normal service.
+ * - `HANDOVER ABANDONED` — the new release gave up before taking over. The
+ *   running daemon was never interrupted.
  * - `STOPPING` — this process is shutting down without a successor.
  *
  * The same state is on `GET /health` as `lifecycle`.
@@ -39,6 +41,7 @@ export class Lifecycle {
 	private phaseValue: LifecyclePhase = "starting";
 	private restartPending: { at: string; reason: string } | undefined;
 	private handoverListener: (() => void) | undefined;
+	private readonly awaitingResume = new Set<string>();
 
 	constructor(
 		private readonly release: string | undefined = undefined,
@@ -96,7 +99,14 @@ export class Lifecycle {
 	/** Shutting down with no successor lined up. */
 	enterStopping(): void {
 		if (this.phaseValue === "draining") return;
+		const wasStandby = this.phaseValue === "standby";
 		this.phaseValue = "stopping";
+		if (wasStandby) {
+			log.warn(
+				"HANDOVER ABANDONED: the new setpoint is exiting without taking over. The running daemon keeps serving; nothing to do.",
+			);
+			return;
+		}
 		log.warn("STOPPING: setpoint is shutting down. Requests will fail until it is started again.");
 	}
 
@@ -108,6 +118,24 @@ export class Lifecycle {
 		if (this.phaseValue !== "draining") return false;
 		if (method === "GET" || method === "HEAD") return false;
 		return !pathname.startsWith("/lifecycle/");
+	}
+
+	/**
+	 * Mark accounts whose loops and jobs from the previous daemon have not been
+	 * resumed yet. Until they are, the ship looks idle to every busy check, and
+	 * work accepted for it would end up sharing it with what is resumed.
+	 */
+	awaitResume(playerIds: Iterable<string>): void {
+		for (const playerId of playerIds) this.awaitingResume.add(playerId);
+	}
+
+	/** This account's work has been resumed: new work can be accepted. */
+	resumed(playerId: string): void {
+		this.awaitingResume.delete(playerId);
+	}
+
+	isAwaitingResume(playerId: string): boolean {
+		return this.awaitingResume.has(playerId);
 	}
 
 	/** Register what runs when a successor asks this process to hand over. */

@@ -232,3 +232,65 @@ describe("SetpointClient", () => {
 		expect(fetchCalls[0]?.init?.body).toBe(JSON.stringify({ level: "debug" }));
 	});
 });
+
+describe("answers that never arrive", () => {
+	const originalFetch = globalThis.fetch;
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	const cutOff = (status: number): void => {
+		globalThis.fetch = (() =>
+			Promise.resolve(new Response('{"success":tr', { status }))) as unknown as typeof fetch;
+	};
+
+	test("a success cut off part way is a lost connection, not an empty result", async () => {
+		cutOff(200);
+		await expect(
+			new SetpointClient({ retryDelayMs: 1 }).request("POST", "/accounts/a/goal"),
+		).rejects.toBeInstanceOf(ConnectionError);
+	});
+
+	test("an error status still counts without its body", async () => {
+		cutOff(500);
+		await expect(new SetpointClient().request("GET", "/health")).rejects.toBeInstanceOf(
+			SetpointHttpError,
+		);
+	});
+
+	test("asks Bun not to time the request out by itself", async () => {
+		let init: unknown;
+		globalThis.fetch = ((_url: unknown, i: unknown) => {
+			init = i;
+			return Promise.resolve(Response.json({}));
+		}) as unknown as typeof fetch;
+		await new SetpointClient().request("GET", "/health");
+		expect(init).toMatchObject({ timeout: false });
+	});
+
+	test("waiting for a job rides out a restart", async () => {
+		let calls = 0;
+		globalThis.fetch = (() => {
+			calls++;
+			return calls <= 4
+				? Promise.reject(new TypeError("refused"))
+				: Promise.resolve(Response.json({ jobId: "j", status: "completed" }));
+		}) as unknown as typeof fetch;
+		const job = await new SetpointClient({ retryDelayMs: 1 }).job("j").wait({ pollMs: 1 });
+		expect(job.status).toBe("completed");
+	});
+
+	test("the battle log is read as an async stream", async () => {
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response(
+					': open\n\ndata: {"type":"tick","battleId":"b","entry":{"tick":1}}\n\ndata: {"type":"ended","reason":"battle_completed"}\n\n',
+				),
+			)) as unknown as typeof fetch;
+		const types: string[] = [];
+		for await (const event of new SetpointClient().account("a").combatMode.battleLog()) {
+			types.push(event.type);
+		}
+		expect(types).toEqual(["tick", "ended"]);
+	});
+});

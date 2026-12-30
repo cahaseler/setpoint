@@ -7,6 +7,7 @@ import type { LibManagedAccount } from "../accounts/lib-types.js";
 import { withAccountLogging } from "../accounts/log-subject.js";
 import type { ProgressRef } from "../dispatcher/goals.js";
 import { type LibGoal, makeLibGoalContext } from "../dispatcher/lib-goal-context.js";
+import { runAbortable } from "../util/aborted-work.js";
 import { errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
 import type { JobManager } from "./job-manager.js";
@@ -55,7 +56,9 @@ export function startGoalJob(jobManager: JobManager, job: GoalJob): void {
 			log.info(`[${playerId}] Async job ${jobId} (${goalType}) aborted before it started`);
 			return;
 		}
-		const result = await withAccountLogging(resolveLive, () => goal.execute(ctx));
+		const result = await runAbortable(controller.signal, () =>
+			withAccountLogging(resolveLive, () => goal.execute(ctx)),
+		);
 		// Refresh state after completion: many mutation responses (deposit, sell, etc.)
 		// don't include V2GameState, leaving the state store stale.
 		try {
@@ -70,6 +73,11 @@ export function startGoalJob(jobManager: JobManager, job: GoalJob): void {
 		.then(run)
 		.catch((err: unknown) => {
 			const message = errorMessage(err);
+			if (controller.signal.aborted) {
+				log.info(`[${playerId}] Async job ${jobId} (${goalType}) stopped: ${message}`);
+				jobManager.fail(jobId, message);
+				return;
+			}
 			log.error(`[${playerId}] Async job ${jobId} (${goalType}) failed: ${message}`);
 			jobManager.fail(jobId, message);
 		});
