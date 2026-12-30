@@ -1,5 +1,7 @@
 /** Standardized CLI output and exit codes for agent consumption. */
 
+import { writeSync } from "node:fs";
+
 export const EXIT_OK = 0;
 export const EXIT_CLIENT_ERROR = 1;
 export const EXIT_SERVER_ERROR = 2;
@@ -13,20 +15,35 @@ export interface OutputStreams {
 	exit(code: number): void;
 }
 
-const defaultStreams: OutputStreams = {
-	stdout: (text) => process.stdout.write(`${text}\n`),
-	stderr: (text) => process.stderr.write(`${text}\n`),
-	exit: (code) => {
-		// When stdout is a pipe, process.stdout.write() may only flush up to the OS
-		// pipe buffer (~64KB on Linux). Excess data is held in Bun's internal stream
-		// buffer. Calling process.exit() immediately discards that buffer, causing
-		// truncation. Wait for the drain event if the buffer hasn't fully flushed.
-		if (process.stdout.writableNeedDrain) {
-			process.stdout.once("drain", () => process.exit(code));
-		} else {
-			process.exit(code);
+/**
+ * Write all of `text` to a file descriptor before returning. A pipe holds about
+ * 64KB, and `process.stdout.write` leaves the rest in a buffer that
+ * `process.exit` then throws away, so `smctl status | jq` got half a document.
+ */
+export function writeAllSync(
+	fd: number,
+	text: string,
+	write: (fd: number, bytes: Uint8Array) => number = writeSync,
+): void {
+	let bytes: Uint8Array = Buffer.from(text, "utf-8");
+	while (bytes.length > 0) {
+		try {
+			bytes = bytes.subarray(write(fd, bytes));
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			// The reader went away, as `| head` does: nobody wants the rest.
+			if (code === "EPIPE") return;
+			if (code !== "EAGAIN") throw err;
+			// The pipe is full. Give the reader a moment to drain it.
+			Bun.sleepSync(1);
 		}
-	},
+	}
+}
+
+const defaultStreams: OutputStreams = {
+	stdout: (text) => writeAllSync(1, `${text}\n`),
+	stderr: (text) => writeAllSync(2, `${text}\n`),
+	exit: (code) => process.exit(code),
 };
 
 export interface CliOutput {

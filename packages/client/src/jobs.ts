@@ -2,20 +2,27 @@
 
 import type { JobRecord } from "@setpoint/protocol";
 import type { SetpointClient } from "./client.js";
-import { TimeoutError } from "./errors.js";
+import { ConnectionError, TimeoutError } from "./errors.js";
 
 const DEFAULT_POLL_MS = 2000;
+const DEFAULT_UNREACHABLE_MS = 60_000;
 
 export interface WaitForJobOptions {
 	/** Delay between polls, in milliseconds. Defaults to 2000. */
 	pollMs?: number;
 	/** Overall wall-clock budget, in milliseconds. Throws `TimeoutError` if exceeded before a terminal status is reached. Unset means wait forever. */
 	timeoutMs?: number;
+	/**
+	 * How long to keep polling while the daemon can't be reached. Defaults to 60s:
+	 * a deploy closes the port for a few seconds, and the job outlives it.
+	 */
+	unreachableMs?: number;
 }
 
 /**
  * Polls `GET /jobs/:jobId` until the job reaches a terminal status
- * (`completed` or `failed`), returning the full `JobRecord`.
+ * (`completed` or `failed`), returning the full `JobRecord`. Rides out a daemon
+ * restart, since the job is still there afterwards.
  *
  * Does NOT throw on `failed` — callers that want "throw on failure"
  * semantics (e.g. `AccountApi.runToCompletion`) inspect `.status` and
@@ -31,10 +38,20 @@ export async function waitForJob(
 	const timeoutMs = opts?.timeoutMs;
 	const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
 
+	let unreachableSince: number | undefined;
 	for (;;) {
-		const job = (await client.request("GET", `/jobs/${encodeURIComponent(jobId)}`)) as JobRecord;
+		let job: JobRecord | undefined;
+		try {
+			job = (await client.request("GET", `/jobs/${encodeURIComponent(jobId)}`)) as JobRecord;
+			unreachableSince = undefined;
+		} catch (err) {
+			if (!(err instanceof ConnectionError)) throw err;
+			unreachableSince ??= Date.now();
+			if (Date.now() - unreachableSince >= (opts?.unreachableMs ?? DEFAULT_UNREACHABLE_MS))
+				throw err;
+		}
 
-		if (job.status === "completed" || job.status === "failed") {
+		if (job?.status === "completed" || job?.status === "failed") {
 			return job;
 		}
 

@@ -25,10 +25,14 @@
  * blocked the IP.
  *
  * The send holds are applied to every frame the lib sends, through its
- * `scheduleSend` hook (see `scheduleSend`): calls, the lib's own automatic
- * retry of a throttled call, and the authentication of a reconnect. Each of
- * those is a request the game counts, so a hold that let any of them through
- * would still be adding to the IP's violation count during a block.
+ * `scheduleSend` hook (see `scheduleSend`): calls and the lib's own automatic
+ * retry of a throttled call. Each of those is a request the game counts, so a
+ * hold that let any of them through would still be adding to the IP's
+ * violation count during a block. A login is the exception. By the time there
+ * is one to send its socket is open, and the game closes a socket that does
+ * not log in promptly with a code the lib treats as final, which would drop
+ * the account until someone reconnected it. During a block the socket opens
+ * are what is held, so few logins are ever sent into one.
  *
  * Two things stay on the account's `query` and `mutate`, wrapped in place (see
  * `install`) so the instance keeps its identity, which `state-freshness.ts`
@@ -43,8 +47,9 @@ import type {
 	TransportAdmissionRequest,
 	WebSocketLike,
 } from "@spacemolt/lib";
-import { retryAfterMsFromClose } from "@spacemolt/lib";
+import { ACTIONS, retryAfterMsFromClose } from "@spacemolt/lib";
 
+import { WorkAbortedError, workSignal } from "../util/aborted-work.js";
 import { createLogger } from "../util/logger.js";
 
 const log = createLogger("game-call-gate");
@@ -362,9 +367,24 @@ export class GameCallGate {
 		request: SendAdmissionRequest,
 		send: () => void,
 	): Promise<void> => {
+		if (request.tool === "spacemolt_auth" && request.action !== "logout") {
+			send();
+			return;
+		}
 		const playerId =
 			request.accountId === undefined ? undefined : this.playerIdByAccountId.get(request.accountId);
-		await this.waitUntilClear(playerId, request.signal);
+		// Queries change nothing, so only a mutation is dropped with its goal.
+		const isMutation = ACTIONS[`${request.tool}/${request.action}`]?.kind === "mutation";
+		const goalSignal = isMutation ? workSignal() : undefined;
+		if (goalSignal?.aborted) throw new WorkAbortedError();
+		try {
+			await this.waitUntilClear(
+				playerId,
+				goalSignal === undefined ? request.signal : AbortSignal.any([request.signal, goalSignal]),
+			);
+		} catch (err) {
+			throw goalSignal?.aborted && !request.signal.aborted ? new WorkAbortedError() : err;
+		}
 		send();
 	};
 
@@ -506,7 +526,12 @@ export class GameCallGate {
 			const original = account[method].bind(account) as (...args: unknown[]) => Promise<unknown>;
 			const gated = async (...args: unknown[]): Promise<unknown> => {
 				await this.waitForConnection(playerId, account);
-				if (method === "mutate") await this.handoverHolds.get(playerId);
+				if (method === "mutate") {
+					await this.handoverHolds.get(playerId);
+					// The goal this belongs to may have been aborted during the wait,
+					// and the ship given to something else.
+					if (workSignal()?.aborted) throw new WorkAbortedError();
+				}
 				try {
 					return await original(...args);
 				} catch (err) {

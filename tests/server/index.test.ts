@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { EventStreams } from "../../src/server/event-stream.js";
 import {
 	isUnboundedRequest,
 	resolveBindHost,
@@ -165,5 +166,35 @@ describe("isUnboundedRequest — fleet and batch routes", () => {
 	test("ordinary reads stay bounded", () => {
 		expect(isUnboundedRequest(new Request("http://x/accounts/p1", { method: "GET" }))).toBe(false);
 		expect(post("/accounts/p1/combat-heartbeat")).toBe(false);
+	});
+});
+
+describe("EventStreams", () => {
+	test("opens at once, keeps a quiet stream alive, and cleans up once when closed", async () => {
+		const streams = new EventStreams(5);
+		let cleanups = 0;
+		const res = streams.respond((sink) => {
+			sink.send('{"n":1}');
+			return () => {
+				cleanups++;
+			};
+		});
+		setTimeout(() => streams.closeAll(), 30);
+		const text = await res.text();
+		expect(text.startsWith(': open\n\ndata: {"n":1}\n\n')).toBe(true);
+		expect(text).toContain(": keepalive\n\n");
+		streams.closeAll();
+		expect(cleanups).toBe(1);
+	});
+
+	test("open streams don't hold up a server that is stopping", async () => {
+		const streams = new EventStreams();
+		const server = Bun.serve({ port: 0, fetch: () => streams.respond(() => () => {}) });
+		const res = await fetch(`http://localhost:${server.port}`);
+		void res.text();
+		streams.closeAll();
+		const start = performance.now();
+		await stopServerWithGracePeriod(server, 5_000);
+		expect(performance.now() - start).toBeLessThan(1_000);
 	});
 });

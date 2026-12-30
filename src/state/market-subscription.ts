@@ -128,6 +128,7 @@ export class MarketSubscriptionKeeper {
 		if (watchesDockedStation(account)) return Promise.resolve();
 		if (holders.pending) return holders.pending;
 
+		const station = dockedBaseId(account);
 		const pending = account
 			.subscribeMarket()
 			.then(() => {
@@ -137,6 +138,9 @@ export class MarketSubscriptionKeeper {
 			})
 			.finally(() => {
 				if (holders.pending === pending) holders.pending = undefined;
+				// The ship may have docked elsewhere meanwhile, when this call was
+				// still the one in flight and nothing was sent for the new station.
+				if (dockedBaseId(account) !== station) this.resubscribeIfDropped(playerId, account);
 			});
 
 		holders.pending = pending;

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { JobManager } from "../../src/server/job-manager.js";
+import type { ProgressRef } from "../../src/dispatcher/goals.js";
+import { failed } from "../../src/dispatcher/goals.js";
+import { JobManager, OUTCOME_UNKNOWN } from "../../src/server/job-manager.js";
 import { createMemoryDatabase } from "../../src/state/database.js";
 
 function makeJobManager(): JobManager {
@@ -288,5 +290,59 @@ describe("jobs orphaned by a restart", () => {
 
 		const afterRestart = new JobManager(db);
 		expect(afterRestart.get(jobId)?.status).toBe("pending");
+	});
+});
+
+describe("jobs across a restart", () => {
+	const statusAfterRestart = (type: string) => {
+		const db = createMemoryDatabase();
+		const { jobId } = new JobManager(db).create("p1", type, {});
+		return new JobManager(db).get(jobId);
+	};
+
+	test("a job that would repeat a gift or an order is failed, not run again", () => {
+		expect(statusAfterRestart("ensure-undocked")?.status).toBe("pending");
+		for (const type of ["gift-to-player", "create-sell-order", "buy-items"]) {
+			const job = statusAfterRestart(type);
+			expect(job?.status).toBe("failed");
+			expect(job?.error).toBe(OUTCOME_UNKNOWN);
+		}
+	});
+
+	test("a shutdown stops running jobs, leaving only those that can resume to do so", async () => {
+		const db = createMemoryDatabase();
+		const jobs = new JobManager(db);
+		const start = (type: string): string => {
+			const { jobId } = jobs.create(`account-${type}`, type, {});
+			const controller = new AbortController();
+			const promise = new Promise<void>((resolve) => {
+				controller.signal.addEventListener("abort", () => {
+					jobs.complete(jobId, failed("aborted after 1 tick(s)", 1));
+					resolve();
+				});
+			});
+			jobs.registerExecution(jobId, controller, {} as ProgressRef, promise);
+			return jobId;
+		};
+		const travel = start("navigate-to-system");
+		const gift = start("gift-to-player");
+		await jobs.suspend();
+
+		const next = new JobManager(db);
+		expect(next.get(travel)?.status).toBe("pending");
+		// This one is known to have stopped part way, which is what it says.
+		expect(next.get(gift)?.result?.message).toContain("aborted after 1");
+	});
+
+	test("a job waiting to be resumed can be cancelled, and is not left waiting for ever", () => {
+		const db = createMemoryDatabase();
+		const before = new JobManager(db);
+		const first = before.create("p1", "ensure-undocked", {}).jobId;
+		const second = before.create("p2", "ensure-undocked", {}).jobId;
+		const jobs = new JobManager(db);
+		expect(jobs.abort(first)).toBe(true);
+		expect(jobs.get(first)?.outcome).toBe("aborted");
+		expect(jobs.failStranded()).toBe(1);
+		expect(jobs.get(second)?.status).toBe("failed");
 	});
 });

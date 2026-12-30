@@ -22,6 +22,7 @@ import type { CombatModeStore } from "../../src/combat/combat-mode-store.js";
 import { HazardModeStore } from "../../src/combat/hazard-mode-store.js";
 import { markStateFresh } from "../../src/dispatcher/state-freshness.js";
 import { Lifecycle } from "../../src/lifecycle/lifecycle.js";
+import { EventStreams } from "../../src/server/event-stream.js";
 import {
 	type HandlerContext,
 	handleAbortAccount,
@@ -244,6 +245,7 @@ function makeContext(
 		gameCallGate: new GameCallGate(),
 		hazardModeStore: { get: () => ({ mode: "retreat" }) } as unknown as HazardModeStore,
 		lifecycle: new Lifecycle(),
+		eventStreams: new EventStreams(),
 		combatModeStore: new FakeCombatModeStore() as unknown as CombatModeStore,
 	};
 }

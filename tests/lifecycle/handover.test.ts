@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { standbyShortfall } from "../../src/index.js";
 import { bindWithRetry, findIncumbent, takeOverFrom } from "../../src/lifecycle/handover.js";
 
 /** A fetch double that answers by path, recording each call. */
@@ -147,5 +148,36 @@ describe("bindWithRetry", () => {
 			),
 		).rejects.toThrow("permission denied");
 		expect(attempts).toBe(1);
+	});
+});
+
+describe("a handover that goes wrong", () => {
+	test("asks again when the first request got no answer from a live incumbent", async () => {
+		let asks = 0;
+		let gone = false;
+		const { fetchImpl } = fakeFetch((_path, method) => {
+			if (method === "POST") {
+				asks++;
+				if (asks === 1) return new DOMException("timed out", "TimeoutError") as unknown as Error;
+				gone = true;
+				return Response.json({ pid: 1 }, { status: 202 });
+			}
+			return gone ? refused() : Response.json({ status: "ok", lifecycle: { pid: 1 } });
+		});
+		await takeOverFrom(
+			7580,
+			{ pid: 1 },
+			{ fetchImpl, sleep: () => Promise.resolve(), isAlive: () => !gone },
+		);
+		expect(asks).toBe(2);
+	});
+
+	test("a standby missing much of the fleet does not take over", () => {
+		expect(standbyShortfall(0, 303)).toContain("303");
+		expect(standbyShortfall(200, 303)).toBeDefined();
+		expect(standbyShortfall(300, 303)).toBeUndefined();
+		expect(standbyShortfall(3, 5)).toBeUndefined();
+		expect(standbyShortfall(0, 2)).toBeDefined();
+		expect(standbyShortfall(5, undefined)).toBeUndefined();
 	});
 });

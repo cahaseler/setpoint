@@ -39,11 +39,13 @@ import type { EventBuffer } from "../state/event-buffer.js";
 import type { MarketSubscriptionKeeper } from "../state/market-subscription.js";
 import type { ObservationSubscriptionKeeper } from "../state/observation-subscription.js";
 import { STATE_SECTION_KEYS, type StateSectionKey, type StateStore } from "../state/store.js";
+import { runAbortable } from "../util/aborted-work.js";
 import { ApiError, HttpError, errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
 import { type LogLevel, getLogLevel, setLogLevel } from "../util/logger.js";
 import type { ExecutingGoalEntry } from "./account-release.js";
 import { forceReleaseAccount, releaseExecutingGoal } from "./account-release.js";
+import type { EventStreams } from "./event-stream.js";
 import { startGoalJob } from "./goal-job.js";
 import {
 	createGoal,
@@ -94,6 +96,8 @@ export interface HandlerContext {
 	gameCallGate: GameCallGate;
 	hazardModeStore: HazardModeStore;
 	lifecycle: Lifecycle;
+	/** Every open event stream, ended together at shutdown. */
+	eventStreams: EventStreams;
 	combatModeStore: CombatModeStore;
 	/** Accounts with a synchronous goal currently executing. Used to prevent races. */
 	executingGoals: Map<string, ExecutingGoalEntry>;
@@ -676,7 +680,9 @@ export async function handleExecuteGoal(
 		log.warn(`[${actualId}] Sync goal not started: ${goalType} — aborted while reading state`);
 		return errorResponse(`${goalType} was aborted before it started`, 409);
 	}
-	const goalPromise = withAccountLogging(resolveLive, () => goal.execute(goalCtx));
+	const goalPromise = runAbortable(goalController.signal, () =>
+		withAccountLogging(resolveLive, () => goal.execute(goalCtx)),
+	);
 	entry.promise = goalPromise;
 
 	// Stream the response rather than blocking on goalPromise.
@@ -2008,11 +2014,26 @@ export function handleGetObservation(
 
 // ── Crafting Events ──────────────────────────────────────────────────
 
-const SSE_HEADERS: Record<string, string> = {
-	"Content-Type": "text/event-stream",
-	"Cache-Control": "no-cache",
-	Connection: "keep-alive",
-};
+/** Stream a buffer's recent entries, then each new one as it arrives. */
+function streamBuffered<T>(
+	ctx: HandlerContext,
+	buffer: {
+		recent(key: string): T[];
+		subscribe(key: string, listener: (e: T) => void): () => void;
+	},
+	playerId: string,
+	serialize: (entry: T) => string,
+	release?: () => void,
+): Response {
+	return ctx.eventStreams.respond((sink) => {
+		for (const entry of buffer.recent(playerId)) sink.send(serialize(entry));
+		const unsubscribe = buffer.subscribe(playerId, (entry) => sink.send(serialize(entry)));
+		return () => {
+			unsubscribe();
+			release?.();
+		};
+	});
+}
 
 /**
  * Streams `crafting_update` pushes for an account as Server-Sent Events:
@@ -2038,24 +2059,7 @@ export function handleCraftingEvents(
 	}
 
 	const actualId = playerIdOf(account);
-	const encoder = new TextEncoder();
-	let unsubscribe: (() => void) | undefined;
-
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller): void {
-			for (const envelope of ctx.craftingEventsStore.recent(actualId)) {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			}
-			unsubscribe = ctx.craftingEventsStore.subscribe(actualId, (envelope) => {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			});
-		},
-		cancel(): void {
-			unsubscribe?.();
-		},
-	});
-
-	return new Response(stream, { headers: SSE_HEADERS });
+	return streamBuffered(ctx, ctx.craftingEventsStore, actualId, JSON.stringify);
 }
 
 // ── Combat Events ────────────────────────────────────────────────────
@@ -2085,24 +2089,7 @@ export function handleCombatEvents(
 	}
 
 	const actualId = playerIdOf(account);
-	const encoder = new TextEncoder();
-	let unsubscribe: (() => void) | undefined;
-
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller): void {
-			for (const envelope of ctx.combatEventsStore.recent(actualId)) {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			}
-			unsubscribe = ctx.combatEventsStore.subscribe(actualId, (envelope) => {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			});
-		},
-		cancel(): void {
-			unsubscribe?.();
-		},
-	});
-
-	return new Response(stream, { headers: SSE_HEADERS });
+	return streamBuffered(ctx, ctx.combatEventsStore, actualId, JSON.stringify);
 }
 
 // ── Pirate Radio Events ──────────────────────────────────────────────
@@ -2130,24 +2117,7 @@ export function handlePirateRadioEvents(
 	}
 
 	const actualId = playerIdOf(account);
-	const encoder = new TextEncoder();
-	let unsubscribe: (() => void) | undefined;
-
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller): void {
-			for (const envelope of ctx.pirateRadioStore.recent(actualId)) {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			}
-			unsubscribe = ctx.pirateRadioStore.subscribe(actualId, (envelope) => {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			});
-		},
-		cancel(): void {
-			unsubscribe?.();
-		},
-	});
-
-	return new Response(stream, { headers: SSE_HEADERS });
+	return streamBuffered(ctx, ctx.pirateRadioStore, actualId, JSON.stringify);
 }
 
 /**
@@ -2199,25 +2169,7 @@ export async function handleObservationEvents(
 		return errorResponse(`Could not subscribe to the observation watch: ${errorMessage(err)}`, 409);
 	}
 
-	const encoder = new TextEncoder();
-	let unsubscribe: (() => void) | undefined;
-
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller): void {
-			for (const envelope of ctx.observationEventsStore.recent(actualId)) {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			}
-			unsubscribe = ctx.observationEventsStore.subscribe(actualId, (envelope) => {
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(envelope)}\n\n`));
-			});
-		},
-		cancel(): void {
-			unsubscribe?.();
-			release();
-		},
-	});
-
-	return new Response(stream, { headers: SSE_HEADERS });
+	return streamBuffered(ctx, ctx.observationEventsStore, actualId, JSON.stringify, release);
 }
 
 /**
@@ -2248,7 +2200,7 @@ async function runCancellable<T>(
 		completedSteps: [],
 		remainingSteps: [],
 	};
-	const promise = run(controller.signal);
+	const promise = runAbortable(controller.signal, () => run(controller.signal));
 
 	const entry: ExecutingGoalEntry = {
 		goalType,
@@ -2304,105 +2256,79 @@ export function handleBattleLogEvents(
 	const sinceTickParam = Number(url.searchParams.get("sinceTick"));
 	let cursor = Number.isFinite(sinceTickParam) ? sinceTickParam : 0;
 
-	const encoder = new TextEncoder();
-	let timer: ReturnType<typeof setInterval> | undefined;
-	let closed = false;
+	return ctx.eventStreams.respond((sink) => {
+		const send = (payload: unknown): void => sink.send(JSON.stringify(payload));
+		/**
+		 * End the tail for real. Without this, a battle that finished kept the
+		 * poll interval alive, so a client that stopped reading without closing
+		 * its stream drew an extra battle.status/battle.log game query every ten
+		 * seconds forever.
+		 */
+		const finish = (payload: unknown): void => {
+			send(payload);
+			sink.close();
+		};
 
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller): void {
-			const send = (payload: unknown): void => {
-				if (closed) return;
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-			};
-
-			/**
-			 * End the tail for real. Without this, a battle that finished kept the
-			 * poll interval alive, so a client that stopped reading without closing
-			 * its EventSource drew an extra battle.status/battle.log game query
-			 * every ten seconds forever.
-			 */
-			const finish = (payload: unknown): void => {
-				// The client may have left while a poll was in flight, which already
-				// closed the stream.
-				if (closed) return;
-				send(payload);
-				closed = true;
-				if (timer) clearInterval(timer);
-				timer = undefined;
-				controller.close();
-			};
-
-			let polling = false;
-			const poll = async (): Promise<void> => {
-				// A slow poll must not overlap the next: both would send the same ticks.
-				if (polling || closed) return;
-				polling = true;
-				try {
-					const live = ctx.manager.getByPlayerId(actualId);
-					if (!live) {
-						finish({ type: "ended", reason: "account_disconnected" });
-						return;
-					}
-
-					let battleId = battleIdParam;
-					if (battleId === undefined) {
-						const status = await live.commands.spacemolt_battle.status();
-						battleId = (status.structuredContent as { battle_id?: string } | undefined)?.battle_id;
-						if (battleId === undefined) return;
-					}
-
-					let body: { entries?: Array<{ tick?: number }>; status?: string } | undefined;
-					let more = true;
-					while (more && !closed) {
-						const from = cursor;
-						const page = (
-							await live.commands.spacemolt_battle.log({
-								id: battleId,
-								tick_start: cursor,
-								limit: BATTLE_LOG_PAGE_SIZE,
-							})
-						).structuredContent as (typeof body & { has_more?: boolean }) | undefined;
-						body = page;
-						for (const entry of page?.entries ?? []) {
-							send({ type: "tick", battleId, entry });
-							if (typeof entry.tick === "number" && entry.tick >= cursor) {
-								cursor = entry.tick + 1;
-							}
-						}
-						more = page?.has_more === true && cursor > from;
-					}
-
-					if (body?.status === "completed") {
-						finish({ type: "ended", reason: "battle_completed", battleId });
-					}
-				} catch (err) {
-					// A battle that has ended, or an account no longer in one, answers
-					// with an error here. That is a normal end to the tail: say why,
-					// then actually stop, rather than re-querying the game every tick
-					// on behalf of a fight that is over.
-					finish({ type: "error", message: errorMessage(err) });
-				} finally {
-					polling = false;
+		let polling = false;
+		const poll = async (): Promise<void> => {
+			// A slow poll must not overlap the next: both would send the same ticks.
+			if (polling || sink.closed) return;
+			polling = true;
+			try {
+				const live = ctx.manager.getByPlayerId(actualId);
+				if (!live) {
+					finish({ type: "ended", reason: "account_disconnected" });
+					return;
 				}
-			};
 
-			// Flush a frame immediately. A stream that writes no bytes leaves the
-			// response headers unsent, so a client waits on a connection that
-			// looks dead until the first tick happens to produce output.
-			send({ type: "open", battleId: battleIdParam ?? null, sinceTick: cursor });
+				let battleId = battleIdParam;
+				if (battleId === undefined) {
+					const status = await live.commands.spacemolt_battle.status();
+					battleId = (status.structuredContent as { battle_id?: string } | undefined)?.battle_id;
+					if (battleId === undefined) return;
+				}
 
-			void poll();
-			timer = setInterval(() => {
-				void poll();
-			}, BATTLE_LOG_POLL_MS);
-		},
-		cancel(): void {
-			closed = true;
-			if (timer) clearInterval(timer);
-		},
+				let body: { entries?: Array<{ tick?: number }>; status?: string } | undefined;
+				let more = true;
+				while (more && !sink.closed) {
+					const from = cursor;
+					const page = (
+						await live.commands.spacemolt_battle.log({
+							id: battleId,
+							tick_start: cursor,
+							limit: BATTLE_LOG_PAGE_SIZE,
+						})
+					).structuredContent as (typeof body & { has_more?: boolean }) | undefined;
+					body = page;
+					for (const entry of page?.entries ?? []) {
+						send({ type: "tick", battleId, entry });
+						if (typeof entry.tick === "number" && entry.tick >= cursor) {
+							cursor = entry.tick + 1;
+						}
+					}
+					more = page?.has_more === true && cursor > from;
+				}
+
+				if (body?.status === "completed") {
+					finish({ type: "ended", reason: "battle_completed", battleId });
+				}
+			} catch (err) {
+				// A battle that has ended, or an account no longer in one, answers
+				// with an error here. That is a normal end to the tail: say why,
+				// then actually stop, rather than re-querying the game every tick
+				// on behalf of a fight that is over.
+				finish({ type: "error", message: errorMessage(err) });
+			} finally {
+				polling = false;
+			}
+		};
+
+		send({ type: "open", battleId: battleIdParam ?? null, sinceTick: cursor });
+
+		void poll();
+		const timer = setInterval(() => void poll(), BATTLE_LOG_POLL_MS);
+		return () => clearInterval(timer);
 	});
-
-	return new Response(stream, { headers: SSE_HEADERS });
 }
 
 /**
@@ -2442,7 +2368,7 @@ function startJob<T>(
 			completedSteps: [],
 			remainingSteps: [],
 		};
-		const promise = work(controller.signal)
+		const promise = runAbortable(controller.signal, () => work(controller.signal))
 			.then((result) => {
 				ctx.jobManager.complete(job.jobId, result as GoalResult);
 			})
@@ -2773,7 +2699,7 @@ export async function runBatchGoal(
 					// Live only if the cache is stale, as for a single goal.
 					await memberCtx.refreshState();
 					if (either.aborted) return failed("aborted", 0);
-					return goal.execute(memberCtx);
+					return runAbortable(either, () => goal.execute(memberCtx));
 				}),
 			);
 			return [playerId, result];
@@ -2993,24 +2919,5 @@ export async function handleMarketEvents(
 		return errorResponse(`Could not subscribe to the station market: ${errorMessage(err)}`, 409);
 	}
 
-	const encoder = new TextEncoder();
-	let unsubscribe: (() => void) | undefined;
-
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller): void {
-			// Already serialized on receipt — see marketEventsStore in index.ts.
-			for (const json of ctx.marketEventsStore.recent(actualId)) {
-				controller.enqueue(encoder.encode(`data: ${json}\n\n`));
-			}
-			unsubscribe = ctx.marketEventsStore.subscribe(actualId, (json) => {
-				controller.enqueue(encoder.encode(`data: ${json}\n\n`));
-			});
-		},
-		cancel(): void {
-			unsubscribe?.();
-			release();
-		},
-	});
-
-	return new Response(stream, { headers: SSE_HEADERS });
+	return streamBuffered(ctx, ctx.marketEventsStore, actualId, (json) => json, release);
 }

@@ -34,6 +34,7 @@ import {
 	releaseExecutingGoal,
 } from "../server/account-release.js";
 import type { EventBuffer } from "../state/event-buffer.js";
+import { runAbortable } from "../util/aborted-work.js";
 import { errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
 import {
@@ -343,9 +344,11 @@ export class CombatReactor {
 			const ctx = makeLibGoalContext(() => this.mustResolveAccount(playerId), signal, {
 				routeFor: (targetSystemId) => routes?.[targetSystemId],
 			});
-			const result = await withAccountLogging(
-				() => this.mustResolveAccount(playerId),
-				() => (this.deps.recover ?? runCombatRecovery)(ctx, target),
+			const result = await runAbortable(signal, () =>
+				withAccountLogging(
+					() => this.mustResolveAccount(playerId),
+					() => (this.deps.recover ?? runCombatRecovery)(ctx, target),
+				),
 			);
 			this.deps.combatEventsStore.record(playerId, {
 				receivedAt: new Date().toISOString(),

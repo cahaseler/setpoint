@@ -340,6 +340,28 @@ describe("loop-persistence", () => {
 			expect(jobManager.get(jobId)?.outcome).toBe("aborted");
 		});
 
+		test("goes on without an account the game keeps refusing", async () => {
+			const account = new FakeLibManagedAccount({ playerId: "player-a", username: "Alpha" });
+			const manager = makeFakeLibManager([account]);
+			manager.connect = (onAccountReady) => {
+				onAccountReady?.(account);
+				return new Promise(() => {}); // one more account, retried for hours
+			};
+			const ready: string[] = [];
+			const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+			await new Promise<void>((resolve) => {
+				void connectAccounts(
+					manager,
+					{ getState: mock(() => null) } as unknown as StateStore,
+					undefined,
+					tempDir,
+					{ stallMs: 5, onStalled: resolve, onAccountReady: (a) => ready.push(a.id ?? "") },
+				);
+			});
+			warnSpy.mockRestore();
+			expect(ready).toEqual(["Alpha"]);
+		});
+
 		test("does not throw when a connected account has no player_id yet", async () => {
 			const loopManager = new LoopManager();
 			const ghost = new FakeLibManagedAccount({ username: "Ghost" }); // no playerId

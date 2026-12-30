@@ -491,9 +491,53 @@ describe("LibAccountManager", () => {
 		const accounts = new Map<string, FakeAccount>();
 		accounts.set("Ghost", new FakeAccount("", "Ghost"));
 		const client = new FakeClient(players, accounts);
-		const mgr = new LibAccountManager(client, { clerkApiKey: "k" });
+		const mgr = new LibAccountManager(client, { clerkApiKey: "k" }, { identityReadDelayMs: 1 });
 
 		await expect(mgr.connectOne("Ghost")).rejects.toThrow("no player_id");
+		// Dropped from the lib too, so adding it again doesn't get the same dead end.
+		expect(client.account("Ghost")).toBeUndefined();
+	});
+
+	test("an account whose first state read failed is read again, then indexed", async () => {
+		const ghost = new FakeAccount("", "Ghost");
+		let reads = 0;
+		ghost.refresh = () => {
+			if (++reads === 1) return Promise.reject(new Error("read_repeat_limited"));
+			ghost.playerId = "pid-ghost";
+			return Promise.resolve(ghost.state);
+		};
+		const client = new FakeClient([player("Ghost", "pid-ghost")], new Map([["Ghost", ghost]]));
+		const mgr = new LibAccountManager(client, { clerkApiKey: "k" }, { identityReadDelayMs: 1 });
+
+		expect((await mgr.connectOne("Ghost")).id).toBe("Ghost");
+		expect(mgr.getByPlayerId("pid-ghost")).toBeDefined();
+	});
+
+	test("connectOne() says why an account could not connect", async () => {
+		const { client } = setup([player("Alpha", "pid-a")]);
+		client.connectFailures.set("Alpha", new Error("token mint refused"));
+		const mgr = new LibAccountManager(client, { clerkApiKey: "k" });
+		await expect(mgr.connectOne("Alpha")).rejects.toThrow("token mint refused");
+	});
+
+	test("onDrift sees the state from before, though the lib updates its object in place", async () => {
+		const { client, accounts } = setup([player("Alpha", "pid-a")]);
+		const account = accounts.get("Alpha") as FakeAccount;
+		const live = { player: { credits: 1 } };
+		account.emitStateChange([], live as never);
+		account.refresh = () => {
+			live.player = { credits: 500 };
+			return Promise.resolve(account.state);
+		};
+		const seen: unknown[] = [];
+		const mgr = new LibAccountManager(
+			client,
+			{ clerkApiKey: "k" },
+			{ onDrift: (_id, before, after) => seen.push([before.player, after.player]) },
+		);
+		await mgr.connect();
+		await mgr.getByPlayerId("pid-a")?.refresh();
+		expect(seen).toEqual([[{ credits: 1 }, { credits: 500 }]]);
 	});
 
 	test("connectOne() connects an owned account never covered by an earlier connect()'s filter", async () => {

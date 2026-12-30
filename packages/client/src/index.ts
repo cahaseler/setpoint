@@ -17,6 +17,7 @@ export type {
 	AccountShipSummary,
 	AccountSummary,
 	AccountsListResult,
+	BattleLogEvent,
 	FleetMoveRequest,
 	AddAccountResult,
 	ConnectedAccountDetail,
@@ -28,6 +29,7 @@ export type {
 } from "./account.js";
 export { SetpointClient } from "./client.js";
 export type {
+	DaemonLifecycle,
 	DashboardAccountEntry,
 	DashboardData,
 	HealthStatus,

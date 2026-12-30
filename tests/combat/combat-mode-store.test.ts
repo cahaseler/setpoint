@@ -68,4 +68,13 @@ describe("CombatModeStore", () => {
 		const store = await CombatModeStore.load(tempDir);
 		await expect(store.clear("never-set")).resolves.toBeUndefined();
 	});
+
+	test("reload picks up what another daemon has written since", async () => {
+		const standby = await CombatModeStore.load(tempDir);
+		const incumbent = await CombatModeStore.load(tempDir);
+		await incumbent.set("p1", "external");
+		expect(standby.get("p1")).toBe("flee");
+		await standby.reload();
+		expect(standby.get("p1")).toBe("external");
+	});
 });

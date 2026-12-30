@@ -29,6 +29,10 @@ const log = createLogger("lib-account-mgr");
 /** How long a `listOwned()` result is trusted before refreshing from Clerk. Keeps a polling dashboard from hammering Clerk's API on every GET /accounts request. */
 const OWNED_LIST_TTL_MS = 60_000;
 
+/** How often, and how far apart, an account whose first state read failed is read again. */
+const IDENTITY_READ_ATTEMPTS = 3;
+const IDENTITY_READ_DELAY_MS = 10_000;
+
 /** How long one server-notice `msg_type` stays suppressed after being logged. A broadcast reaches every account's socket at once, so without this a single announcement writes one line per connected account. */
 const NOTICE_LOG_WINDOW_MS = 60_000;
 
@@ -113,6 +117,8 @@ export interface LibAccountManagerOptions {
 	 * collapsing — the hazard reactor decides whether to pull the ship out.
 	 */
 	onHazardWarning?: (playerId: string, warning: NotificationPayloads["hazard_warning"]) => void;
+	/** Wait between attempts to read an account that connected without its state. Overridable for tests. */
+	identityReadDelayMs?: number;
 }
 
 /**
@@ -125,6 +131,8 @@ export class LibAccountManager {
 	private readonly usernameToPlayerId = new Map<string, string>();
 	/** Usernames/ids with an in-flight connectOne/register call. */
 	private readonly connecting = new Set<string>();
+	/** Accounts being read again because they connected without a player_id. */
+	private readonly identifying = new WeakMap<LibManagedAccount, Promise<boolean>>();
 	/** Cached `listOwned()` result and the time it was fetched, for the TTL below. */
 	private ownedListCache: { players: ClerkPlayer[]; fetchedAt: number } | undefined;
 	/** Shared across every account so one fleet-wide broadcast logs once, not once per socket. */
@@ -151,7 +159,7 @@ export class LibAccountManager {
 		// given account came in through.
 		this.client.onAccountConnected((account) => {
 			if (!account.player?.id) {
-				log.warn("Connected account has no player_id after connect; skipping index");
+				void this.identify(account);
 				return;
 			}
 			this.indexAndWire(account);
@@ -178,6 +186,45 @@ export class LibAccountManager {
 				this.usernameToPlayerId.delete(usernameKey);
 			}
 		});
+	}
+
+	/**
+	 * Index an account that connected without its state. The lib carries on when
+	 * the read after login fails, but without a player_id setpoint cannot place
+	 * the account, and the lib still holds it: every later attempt to add it
+	 * would get this same instance back. So read it again, and if that keeps
+	 * failing remove it from the lib, so that a later attempt starts clean.
+	 */
+	private identify(account: LibManagedAccount): Promise<boolean> {
+		let identified = this.identifying.get(account);
+		if (identified === undefined) {
+			identified = this.readIdentity(account);
+			this.identifying.set(account, identified);
+		}
+		return identified;
+	}
+
+	private async readIdentity(account: LibManagedAccount): Promise<boolean> {
+		const label = account.id ?? "?";
+		const delayMs = this.opts.identityReadDelayMs ?? IDENTITY_READ_DELAY_MS;
+		log.warn(`[${label}] Connected without its state; reading it again`);
+		for (let attempt = 1; attempt <= IDENTITY_READ_ATTEMPTS; attempt++) {
+			await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+			try {
+				await account.refresh();
+			} catch (err) {
+				log.warn(
+					`[${label}] State read ${attempt}/${IDENTITY_READ_ATTEMPTS} failed: ${errorMessage(err)}`,
+				);
+			}
+			if (account.player?.id) {
+				this.indexAndWire(account);
+				return true;
+			}
+		}
+		log.error(`[${label}] Has no player_id, so it cannot be used; disconnecting it`);
+		if (account.id !== undefined) await this.client.remove(account.id);
+		return false;
 	}
 
 	/**
@@ -314,7 +361,10 @@ export class LibAccountManager {
 			// own-property override shadows the lib's prototype method, so no call
 			// site needs to change.
 			(account as { refresh: LibManagedAccount["refresh"] }).refresh = async () => {
-				const before = account.state;
+				// A copy: the lib updates its state object in place, so the original
+				// would read the same as `after`. It replaces whole sections rather
+				// than editing them, so one level is enough.
+				const before = { ...account.state };
 				const after = await originalRefresh();
 				onDrift(playerId, before, after, account);
 				return after;
@@ -394,7 +444,12 @@ export class LibAccountManager {
 			try {
 				const notice = classifyServerNotice(frame.type, frame.payload, frame.request_id);
 				if (!notice) return;
-				const suppressed = this.noticeLimiter.admit(notice.type, Date.now());
+				// An unsolicited event happened to this one ship, so another ship's
+				// must not hide it. The other kinds are broadcasts.
+				const suppressed =
+					notice.kind === "unsolicited-event"
+						? this.perAccountLimiter.admit(`${notice.type}:${playerId}`, Date.now())
+						: this.noticeLimiter.admit(notice.type, Date.now());
 				if (suppressed === null) return;
 				const alsoSeen =
 					suppressed > 0 ? ` (+${suppressed} duplicate(s) suppressed since the last line)` : "";
@@ -446,7 +501,20 @@ export class LibAccountManager {
 		const filter = buildOwnedFilter(this.config.filter);
 		await this.client.connectOwned({
 			filter,
-			...(onAccountReady ? { onConnect: onAccountReady } : {}),
+			...(onAccountReady
+				? {
+						onConnect: (account: LibManagedAccount): void => {
+							if (account.player?.id) {
+								onAccountReady(account);
+								return;
+							}
+							void this.identify(account).then((ok) => {
+								if (ok) onAccountReady(account);
+							});
+						},
+					}
+				: {}),
+			onError: (id, err) => log.error(`[${id}] Could not connect: ${errorMessage(err)}`),
 		});
 		log.info(`Connected ${this.byPlayerId.size} account(s)`);
 	}
@@ -472,13 +540,20 @@ export class LibAccountManager {
 		this.connecting.add(idOrUsername.toLowerCase());
 		try {
 			const target = idOrUsername.toLowerCase();
+			let failure: unknown;
 			const [account] = await this.client.connectOwned({
 				filter: (p) => p.id === idOrUsername || p.username.toLowerCase() === target,
+				onError: (_id, err) => {
+					failure = err;
+				},
 			});
+			if (!account && failure !== undefined) {
+				throw new Error(`Could not connect "${idOrUsername}": ${errorMessage(failure)}`);
+			}
 			if (!account) {
 				throw new Error(`No account owned by the configured Clerk user matches "${idOrUsername}"`);
 			}
-			if (!account.player?.id) {
+			if (!account.player?.id && !(await this.identify(account))) {
 				throw new Error("Connected account has no player_id after connect");
 			}
 			return account;
@@ -494,9 +569,9 @@ export class LibAccountManager {
 		this.connecting.add(params.username.toLowerCase());
 		try {
 			const { account, result } = await this.client.register(params);
-			if (!account.player?.id) {
-				throw new Error("Connected account has no player_id after connect");
-			}
+			// The player exists whether or not its state can be read, and the
+			// password is given out only once, so the caller always gets the result.
+			if (!account.player?.id) await this.identify(account);
 			return { account, result };
 		} finally {
 			this.connecting.delete(params.username.toLowerCase());

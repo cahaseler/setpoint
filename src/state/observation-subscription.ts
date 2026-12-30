@@ -38,6 +38,8 @@ interface Holders {
 	activeScanRefs: number;
 	/** In-flight subscribe, so concurrent stream opens issue one call, not N. */
 	pending: Promise<void> | undefined;
+	/** Whether the in-flight subscribe asks for an active sweep. */
+	pendingActiveScan: boolean;
 }
 
 export class ObservationSubscriptionKeeper {
@@ -107,7 +109,7 @@ export class ObservationSubscriptionKeeper {
 	private holdersFor(playerId: string): Holders {
 		let holders = this.byPlayerId.get(playerId);
 		if (!holders) {
-			holders = { refs: 0, activeScanRefs: 0, pending: undefined };
+			holders = { refs: 0, activeScanRefs: 0, pending: undefined, pendingActiveScan: false };
 			this.byPlayerId.set(playerId, holders);
 		}
 		return holders;
@@ -131,7 +133,12 @@ export class ObservationSubscriptionKeeper {
 		if (account.observationSubscribed && (!wantActiveScan || account.observationActiveScan)) {
 			return Promise.resolve();
 		}
-		if (holders.pending) return holders.pending;
+		if (holders.pending) {
+			if (!wantActiveScan || holders.pendingActiveScan) return holders.pending;
+			// The one in flight won't start the sweep, so ask again after it.
+			const retry = (): Promise<void> => this.subscribeOnce(playerId, account, holders);
+			return holders.pending.then(retry, retry);
+		}
 
 		const pending = account
 			.subscribeObservation(wantActiveScan)
@@ -145,6 +152,7 @@ export class ObservationSubscriptionKeeper {
 			});
 
 		holders.pending = pending;
+		holders.pendingActiveScan = wantActiveScan;
 		return pending;
 	}
 

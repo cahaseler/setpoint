@@ -51,6 +51,7 @@ import {
 	releaseExecutingGoal,
 } from "../server/account-release.js";
 import type { EventBuffer } from "../state/event-buffer.js";
+import { runAbortable } from "../util/aborted-work.js";
 import { errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
 import { type RecoveryTarget, resolveRecoveryTarget } from "./combat-recovery.js";
@@ -196,7 +197,10 @@ export class HazardReactor {
 		try {
 			await withAccountLogging(
 				() => this.mustResolve(playerId),
-				() => this.dock(playerId, payload, loopType, loopOptions, controller.signal),
+				() =>
+					runAbortable(controller.signal, () =>
+						this.dock(playerId, payload, loopType, loopOptions, controller.signal),
+					),
 			);
 		} finally {
 			finish();

@@ -1,5 +1,6 @@
 import type { GameState } from "@spacemolt/lib";
 import type { StoredGameState } from "../state/store.js";
+import { runAbortable } from "../util/aborted-work.js";
 import { errorMessage } from "../util/errors.js";
 import { createLogger } from "../util/logger.js";
 import type { GoalResult, IterationResult, LoopOptions, LoopResult } from "./goals.js";
@@ -167,7 +168,7 @@ export async function runLibLoop(
 			const iterationCtx = makeLibGoalContext(() => ctx.account, options.signal ?? ctx.signal, {
 				routeFor: ctx.routeFor,
 			});
-			result = await goal.execute(iterationCtx);
+			result = await runAbortable(iterationCtx.signal, () => goal.execute(iterationCtx));
 		} catch (err) {
 			if (options.signal?.aborted) {
 				log.info(`[${playerId}] Loop cancelled during iteration ${i + 1}`);
