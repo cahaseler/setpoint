@@ -57,6 +57,7 @@ describe("LibMiningIteration", () => {
 		const { goal, ranCount } = runGoalDouble();
 		const result = await new LibMiningIteration({
 			iterationName: "mining-iteration",
+			miningSystemId: "belt_system",
 			miningPoiId: "belt_1",
 			runGoal: goal,
 			sellOptions,
@@ -121,6 +122,7 @@ describe("LibMiningIteration", () => {
 
 		const result = await new LibMiningIteration({
 			iterationName: "mining-iteration",
+			miningSystemId: "belt_system",
 			miningPoiId: "belt_1",
 			runGoal,
 			sellOptions,
@@ -146,6 +148,7 @@ describe("LibMiningIteration", () => {
 		const { goal, ranCount } = runGoalDouble();
 		const result = await new LibMiningIteration({
 			iterationName: "mining-iteration",
+			miningSystemId: "belt_system",
 			miningPoiId: "belt_1",
 			runGoal: goal,
 			sellOptions: { systemId: "alpha", stationPoiId: "sol_station", baseId: "sol_base" },

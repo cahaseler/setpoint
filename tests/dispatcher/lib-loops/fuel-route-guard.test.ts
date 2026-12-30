@@ -34,6 +34,7 @@ describe("LibFuelRouteGuard", () => {
 		);
 		const result = await new LibFuelRouteGuard({
 			name: "fuel-route-guard",
+			destinationSystemId: "sol",
 			destinationPoiId: "station-1",
 			minFuelReserve: 0,
 		}).execute(makeLibGoalContext(account));
@@ -51,6 +52,7 @@ describe("LibFuelRouteGuard", () => {
 		);
 		const result = await new LibFuelRouteGuard({
 			name: "fuel-route-guard",
+			destinationSystemId: "sol",
 			destinationPoiId: "station-1",
 			minFuelReserve: 0,
 		}).execute(makeLibGoalContext(account));
@@ -84,6 +86,7 @@ describe("LibFuelRouteGuard", () => {
 		);
 		const result = await new LibFuelRouteGuard({
 			name: "fuel-route-guard",
+			destinationSystemId: "sol",
 			destinationPoiId: "station-1",
 			minFuelReserve: 0,
 		}).execute(makeLibGoalContext(account));
@@ -117,6 +120,7 @@ describe("LibFuelRouteGuard", () => {
 		);
 		const result = await new LibFuelRouteGuard({
 			name: "fuel-route-guard",
+			destinationSystemId: "sol",
 			destinationPoiId: "station-1",
 			minFuelReserve: 0,
 		}).execute(makeLibGoalContext(account));
@@ -131,6 +135,7 @@ describe("LibFuelRouteGuard", () => {
 		);
 		const result = await new LibFuelRouteGuard({
 			name: "fuel-route-guard",
+			destinationSystemId: "sol",
 			destinationPoiId: "station-1",
 			minFuelReserve: 10,
 		}).execute(makeLibGoalContext(account));

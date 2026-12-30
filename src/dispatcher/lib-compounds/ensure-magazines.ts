@@ -162,7 +162,7 @@ export class LibEnsureMagazines implements LibGoal {
 	 * plausible out of the hold.
 	 */
 	private desiredAmmo(weapon: WeaponModule, weapons: WeaponModule[]): string | undefined {
-		const explicit = this.options.ammo?.[weapon.module_id] ?? this.options.ammo?.[weapon.type_id];
+		const explicit = this.requestedAmmo(weapon);
 		if (explicit !== undefined) return explicit;
 		if (weapon.loaded_ammo_id !== undefined) return weapon.loaded_ammo_id;
 
@@ -174,6 +174,11 @@ export class LibEnsureMagazines implements LibGoal {
 				.map((w) => w.loaded_ammo_id as string),
 		);
 		return siblingAmmo.size === 1 ? [...siblingAmmo][0] : undefined;
+	}
+
+	/** The ammunition the caller named for this gun, by instance or by type. */
+	private requestedAmmo(weapon: WeaponModule): string | undefined {
+		return this.options.ammo?.[weapon.module_id] ?? this.options.ammo?.[weapon.type_id];
 	}
 
 	private before(weapon: WeaponModule): Record<string, unknown> {
@@ -217,11 +222,22 @@ export class LibEnsureMagazines implements LibGoal {
 				: {}),
 		};
 
-		if (shortfall <= 0) {
+		// A full magazine of the wrong ammunition is not what the caller asked
+		// for, whatever the policy says about topping up.
+		const wrongAmmo =
+			this.requestedAmmo(weapon) !== undefined &&
+			weapon.loaded_ammo_id !== undefined &&
+			weapon.loaded_ammo_id !== desired;
+
+		if (shortfall <= 0 && !wrongAmmo) {
 			return { ...base, ok: true, action: "none", before: this.before(weapon) };
 		}
 
-		if (policy === "half" && weapon.current_ammo > Math.floor(weapon.magazine_size / 2)) {
+		if (
+			!wrongAmmo &&
+			policy === "half" &&
+			weapon.current_ammo > Math.floor(weapon.magazine_size / 2)
+		) {
 			return {
 				...base,
 				ok: true,
@@ -268,7 +284,11 @@ export class LibEnsureMagazines implements LibGoal {
 			const code = outcome === undefined ? "missing_result" : outcome.errorCode;
 			// The game refuses a full magazine and spends nothing, so a gun that
 			// filled between our read and the reload is already where we wanted it.
-			if (code === "magazine_full") {
+			const loaded = this.ammoFedWeapons(ctx).find(
+				(w) => w.module_id === weapon.module_id,
+			)?.loaded_ammo_id;
+			const holdsWanted = loaded === undefined || loaded === pending.entry.ammoItemId;
+			if (code === "magazine_full" && holdsWanted) {
 				return {
 					...base,
 					ok: true,

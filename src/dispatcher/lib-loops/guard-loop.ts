@@ -4,13 +4,16 @@ import type { GoalResult, LoopOptions, LoopResult } from "../goals.js";
 import { failed, succeeded } from "../goals.js";
 import { LibPrepareAtStation } from "../lib-compounds/prepare-at-station.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
-import { type LibGoalFactory, runLibLoop } from "../lib-loops.js";
+import { type LibGoalFactory, abortableDelay, runLibLoop } from "../lib-loops.js";
 import { LibEnsureUndocked } from "../lib-primitives/ensure-undocked.js";
 import { LibGoToPoi } from "../lib-primitives/go-to-poi.js";
 import { LibNavigateToSystem } from "../lib-primitives/navigate-to-system.js";
 import { runLibSequence } from "../lib-sequence.js";
 
 const log = createLogger("loop:guard");
+
+/** How long to wait between looks at a clear area: one game tick, since nothing changes faster. */
+const CLEAR_SWEEP_DELAY_MS = 10_000;
 
 /** Options for the GuardLoop. */
 export interface GuardLoopOptions {
@@ -53,6 +56,8 @@ export interface GuardLoopOptions {
 	fuelThreshold?: number;
 	/** Loop control options (signal, maxIterations, shouldContinue). */
 	loopOptions?: LoopOptions;
+	/** Wait between looks at a clear area. Overridable for tests. */
+	clearSweepDelayMs?: number;
 }
 
 /**
@@ -67,7 +72,10 @@ export interface GuardLoopOptions {
 class LibClearPirates implements LibGoal {
 	readonly name = "clear-pirates";
 
-	constructor(private readonly engagement: "auto" | "external" = "auto") {}
+	constructor(
+		private readonly engagement: "auto" | "external",
+		private readonly clearSweepDelayMs: number,
+	) {}
 
 	async execute(ctx: LibGoalContext): Promise<GoalResult> {
 		let ticksUsed = 0;
@@ -83,11 +91,9 @@ class LibClearPirates implements LibGoal {
 			const pirates = nearbyResp.structuredContent?.pirates ?? [];
 
 			if (pirates.length === 0) {
-				const message =
-					ticksUsed > 0
-						? `Cleared area after ${ticksUsed} attack(s)`
-						: "Area clear, no pirates found";
-				return succeeded(message, ticksUsed);
+				if (ticksUsed > 0) return succeeded(`Cleared area after ${ticksUsed} attack(s)`, ticksUsed);
+				await abortableDelay(this.clearSweepDelayMs, ctx.signal);
+				return succeeded("Area clear, no pirates found", 0);
 			}
 
 			const state = await ctx.refreshState();
@@ -139,10 +145,10 @@ export async function runGuardLoop(
 ): Promise<LoopResult> {
 	log.info(`Starting guard loop: home=${options.homeBaseId} → guard=${options.guardPoiId}`);
 
-	const repairThreshold = (options.repairThreshold ?? 100) / 100;
-	const fuelThreshold = (options.fuelThreshold ?? 0) / 100;
-
 	const factory: LibGoalFactory = (state: Readonly<GameState>): LibGoal => {
+		// Read per iteration so option patches (PATCH /loop) apply from the next one.
+		const repairThreshold = (options.repairThreshold ?? 100) / 100;
+		const fuelThreshold = (options.fuelThreshold ?? 0) / 100;
 		const hull = state.ship?.hull ?? 0;
 		const maxHull = state.ship?.max_hull ?? 1;
 		const fuel = state.ship?.fuel ?? 0;
@@ -170,7 +176,12 @@ export async function runGuardLoop(
 		steps.push(new LibEnsureUndocked());
 		steps.push(new LibNavigateToSystem(options.guardSystemId));
 		steps.push(new LibGoToPoi(options.guardPoiId));
-		steps.push(new LibClearPirates(options.engagement ?? "auto"));
+		steps.push(
+			new LibClearPirates(
+				options.engagement ?? "auto",
+				options.clearSweepDelayMs ?? CLEAR_SWEEP_DELAY_MS,
+			),
+		);
 
 		return {
 			name: "guard-sweep",

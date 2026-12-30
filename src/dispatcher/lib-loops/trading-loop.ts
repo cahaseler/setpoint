@@ -69,6 +69,7 @@ export function runTradingLoop(
 						systemId: options.buyStation.systemId,
 						poiId: options.buyStation.poiId,
 						baseId: options.buyStation.baseId,
+						countAboard: true,
 						items: options.items.map((item) => ({
 							itemId: item.itemId,
 							maxPrice: item.maxBuyPrice,

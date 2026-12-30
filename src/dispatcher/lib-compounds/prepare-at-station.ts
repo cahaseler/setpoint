@@ -112,7 +112,7 @@ export class LibPrepareAtStation implements LibGoal {
 		}
 
 		if (this.options.repair !== false) {
-			steps.push(new LibEnsureRepaired());
+			steps.push(new LibEnsureRepaired({ requireFull: false }));
 		}
 
 		log.info(

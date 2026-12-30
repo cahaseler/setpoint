@@ -45,10 +45,11 @@ export interface UnloadAtStationOptions {
  * Steps:
  * 1. PrepareAtStation — navigate, dock, optionally refuel, optionally repair
  * 2. Unload based on destType:
- *    - personal-storage: SellOrDepositCargo (deposits items without buyers)
+ *    - personal-storage: SellOrDepositCargo with skipMarket=true (never sells)
  *    - faction-storage: SellOrDepositCargo with skipMarket=true (reads live cargo)
  *    - gift: GiftToPlayer for each cargo item
- *    - market: ListCargoForSale with min prices
+ *    - market: ListCargoForSale for items with a minPrice; listed items without one
+ *      sell to current buyers, and what nobody wants goes to personal storage
  */
 export class LibUnloadAtStation implements LibGoal {
 	readonly name = "unload-at-station";
@@ -67,6 +68,16 @@ export class LibUnloadAtStation implements LibGoal {
 			return {
 				success: false,
 				message: `Unknown destType "${this.options.destType}" — valid: ${UNLOAD_DEST_TYPES.join(", ")}`,
+				alreadySatisfied: false,
+				ticksUsed: 0,
+				steps: [],
+			};
+		}
+
+		if (this.options.destType === "gift" && !this.options.targetPlayer) {
+			return {
+				success: false,
+				message: 'targetPlayer is required when destType is "gift"',
 				alreadySatisfied: false,
 				ticksUsed: 0,
 				steps: [],
@@ -92,7 +103,7 @@ export class LibUnloadAtStation implements LibGoal {
 	private buildUnloadSteps(ctx: LibGoalContext): LibGoal[] {
 		switch (this.options.destType) {
 			case "personal-storage":
-				return [new LibSellOrDepositCargo()];
+				return [new LibSellOrDepositCargo({ skipMarket: true })];
 
 			case "faction-storage":
 				// Read live cargo at execution time (not from state snapshot) to avoid
@@ -120,17 +131,15 @@ export class LibUnloadAtStation implements LibGoal {
 					// No price config — sell at whatever price via SellOrDepositCargo
 					return [new LibSellOrDepositCargo()];
 				}
+				const priced = itemPrices.filter(
+					(item): item is { itemId: string; minPrice: number } => item.minPrice !== undefined,
+				);
+				const unpriced = itemPrices.filter((item) => item.minPrice === undefined);
 				return [
-					new LibListCargoForSale({
-						items: itemPrices
-							.filter(
-								(item): item is { itemId: string; minPrice: number } => item.minPrice !== undefined,
-							)
-							.map((item) => ({
-								itemId: item.itemId,
-								minPrice: item.minPrice,
-							})),
-					}),
+					...(priced.length > 0 ? [new LibListCargoForSale({ items: priced })] : []),
+					...(unpriced.length > 0
+						? [new LibSellOrDepositCargo({ itemIds: unpriced.map((item) => item.itemId) })]
+						: []),
 				];
 			}
 		}

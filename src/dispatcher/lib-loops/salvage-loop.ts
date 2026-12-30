@@ -26,7 +26,7 @@ export interface SalvageLoopOptions {
 	maxAttempts?: number;
 	/** Where to deposit unsold cargo items. Defaults to "personal". */
 	depositTarget?: "personal" | "faction";
-	/** Whether to repair hull at the sell station each iteration. Defaults to false. */
+	/** Whether to repair hull at the sell station each iteration. Defaults to true. */
 	repair?: boolean;
 	/** Skip market check and deposit all cargo directly without selling. */
 	skipMarket?: boolean;
@@ -80,6 +80,7 @@ export function runSalvageLoop(
 		};
 		return new LibMiningIteration({
 			iterationName: "salvage-iteration",
+			miningSystemId: options.salvageSystemId,
 			miningPoiId: options.salvagePoiId,
 			runGoal: new LibLootRun({
 				systemId: options.salvageSystemId,

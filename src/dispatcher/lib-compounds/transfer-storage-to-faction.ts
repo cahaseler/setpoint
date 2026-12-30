@@ -2,7 +2,7 @@ import type { StorageResponse } from "@spacemolt/lib";
 import { SpacemoltError } from "@spacemolt/lib";
 import { createLogger } from "../../util/logger.js";
 import type { CompoundGoalResult, GoalResult, StepResult } from "../goals.js";
-import { failed, succeeded } from "../goals.js";
+import { alreadySatisfied, failed, succeeded } from "../goals.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
 
 const log = createLogger("goal:transfer-storage-to-faction");
@@ -84,6 +84,7 @@ export class LibTransferStorageToFaction implements LibGoal {
 		let totalTicks = 0;
 		let transferredCount = 0;
 		let skippedAtCap = 0;
+		const failures: string[] = [];
 
 		for (const item of items) {
 			// Check for external cancellation between items — personal storage can
@@ -104,9 +105,11 @@ export class LibTransferStorageToFaction implements LibGoal {
 			stepResults.push({ goalName: `transfer-${item.item_id}`, result });
 			totalTicks += result.ticksUsed;
 
-			if (result.success && !result.alreadySatisfied) {
+			if (!result.success) {
+				failures.push(result.message);
+			} else if (!result.alreadySatisfied) {
 				transferredCount++;
-			} else if (result.alreadySatisfied) {
+			} else {
 				skippedAtCap++;
 			}
 		}
@@ -116,11 +119,23 @@ export class LibTransferStorageToFaction implements LibGoal {
 			stepResults.push({ goalName: "transfer-credits", result });
 			totalTicks += result.ticksUsed;
 
-			if (result.success && !result.alreadySatisfied) {
+			if (!result.success) {
+				failures.push(result.message);
+			} else if (!result.alreadySatisfied) {
 				transferredCount++;
-			} else if (result.alreadySatisfied) {
+			} else {
 				skippedAtCap++;
 			}
+		}
+
+		if (transferredCount === 0 && failures.length > 0) {
+			return {
+				success: false,
+				message: `Nothing transferred: ${failures.join("; ")}`,
+				alreadySatisfied: false,
+				ticksUsed: totalTicks,
+				steps: stepResults,
+			};
 		}
 
 		// If nothing was transferred, treat as alreadySatisfied to stop the loop.
@@ -141,7 +156,7 @@ export class LibTransferStorageToFaction implements LibGoal {
 			success: true,
 			message: `Transferred ${transferredCount}/${totalItems} item type(s)${
 				skippedAtCap > 0 ? `, ${skippedAtCap} at cap` : ""
-			} (${totalTicks} tick(s))`,
+			}${failures.length > 0 ? `, ${failures.length} failed: ${failures.join("; ")}` : ""} (${totalTicks} tick(s))`,
 			alreadySatisfied: false,
 			ticksUsed: totalTicks,
 			steps: stepResults,
@@ -177,7 +192,12 @@ export class LibTransferStorageToFaction implements LibGoal {
 
 			// Try to parse cap information from the error message
 			const match = CAP_ERROR_REGEX.exec(err.message);
-			if (!match) throw err;
+			if (!match) {
+				// Refused for the cap, in wording that doesn't say how much still fits.
+				if (err.code !== "storage_cap_exceeded") throw err;
+				log.warn(`Skipping ${itemId}: ${err.message}`);
+				return alreadySatisfied(`Skipped ${itemId}: ${err.message}`);
+			}
 
 			const current = Number.parseInt(match[1] as string, 10);
 			const cap = Number.parseInt(match[2] as string, 10);

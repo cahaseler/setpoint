@@ -112,7 +112,14 @@ export class LibEnsureLoadout implements LibGoal {
 		}
 
 		// Step 3: Analyze current loadout using count-based comparison to handle duplicate module types
-		const currentModules = this.getModules(ctx);
+		// Modules built into the hull can't come off, so they fill desired slots
+		// first and are never queued for removal.
+		const isFixed = (mod: ModuleRecord): boolean => mod["fixed"] === true;
+		const installed = this.getModules(ctx);
+		const currentModules = [
+			...installed.filter(isFixed),
+			...installed.filter((mod) => !isFixed(mod)),
+		];
 
 		const desiredCounts = new Map<string, number>();
 		for (const typeId of this.options.modules) {
@@ -128,7 +135,7 @@ export class LibEnsureLoadout implements LibGoal {
 			const kept = keepCounts.get(typeId) ?? 0;
 			if (kept < desired) {
 				keepCounts.set(typeId, kept + 1);
-			} else {
+			} else if (!isFixed(mod)) {
 				toUninstall.push(mod);
 			}
 		}
@@ -204,10 +211,22 @@ export class LibEnsureLoadout implements LibGoal {
 
 		// Step 6: Cleanup — deposit remaining cargo
 		log.info("Step 6: Cleanup — depositing remaining cargo");
-		const cleanupGoal = new LibEnsureEmptyCargo();
+		const keptAboard =
+			this.resolveStorage(ctx) === "cargo"
+				? willUninstall.map((mod) => String(mod["type_id"]))
+				: [];
+		const cleanupGoal = new LibEnsureEmptyCargo({ keepItemIds: keptAboard });
 		const cleanupResult = await cleanupGoal.execute(ctx);
 		stepResults.push({ goalName: "cleanup-cargo", result: cleanupResult });
 		totalTicks += cleanupResult.ticksUsed;
+		if (!cleanupResult.success) {
+			return this.buildResult(
+				false,
+				`Modules fitted, but failed at cleanup-cargo: ${cleanupResult.message}`,
+				totalTicks,
+				stepResults,
+			);
+		}
 
 		return this.buildResult(
 			true,

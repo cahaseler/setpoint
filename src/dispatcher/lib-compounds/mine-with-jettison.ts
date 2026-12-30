@@ -7,7 +7,11 @@ import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
 import { LibJettisonCargo } from "../lib-primitives/jettison-cargo.js";
 import type { LocationWaitOptions } from "../wait-for-location.js";
 import { waitForLocation } from "../wait-for-location.js";
-import { MINING_DEPLETION_CODES, formatDepletionMessage } from "./mining-error-codes.js";
+import {
+	MINING_DEPLETION_CODES,
+	filteredMineMessage,
+	formatDepletionMessage,
+} from "./mining-error-codes.js";
 
 const log = createLogger("goal:mine-with-jettison");
 
@@ -174,8 +178,9 @@ export class LibMineWithJettison implements LibGoal {
 			const cargoBeforeAttempt = currentState.ship?.cargo_used ?? 0;
 
 			let retriedMidTransit = false;
+			let filtered: string | undefined;
 			try {
-				await ctx.account.commands.spacemolt.mine();
+				filtered = filteredMineMessage((await ctx.account.commands.spacemolt.mine()).delta.details);
 				ticksUsed++;
 				currentState = await ctx.refreshState();
 			} catch (err) {
@@ -210,7 +215,9 @@ export class LibMineWithJettison implements LibGoal {
 						);
 						if (!settled.location?.in_transit) {
 							try {
-								await ctx.account.commands.spacemolt.mine();
+								filtered = filteredMineMessage(
+									(await ctx.account.commands.spacemolt.mine()).delta.details,
+								);
 								ticksUsed++;
 								currentState = await ctx.refreshState();
 								retriedMidTransit = true;
@@ -254,6 +261,11 @@ export class LibMineWithJettison implements LibGoal {
 					log.warn(`Mine rejected: ${err.message}`);
 					return failed(`Mine rejected: ${err.message}`, ticksUsed);
 				}
+			}
+
+			if (filtered !== undefined) {
+				log.warn(filtered);
+				return failed(filtered, ticksUsed);
 			}
 
 			if (!currentState.ship) {

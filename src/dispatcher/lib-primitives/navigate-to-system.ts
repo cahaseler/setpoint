@@ -92,7 +92,7 @@ export class LibNavigateToSystem implements LibGoal {
 			undockTicks = 1;
 		}
 
-		const result = await this.jumpRoute(ctx, currentSystemId, undockTicks, false, 10);
+		const result = await this.jumpRoute(ctx, currentSystemId, undockTicks, false, 10, undefined);
 		// Sync position after navigation. Jumps may return a delta that does not carry
 		// V2GameState location, so the cache can lag the actual position after a route.
 		// Force a live read so the next goal sees the true arrival system.
@@ -110,6 +110,7 @@ export class LibNavigateToSystem implements LibGoal {
 		ticksUsedSoFar: number,
 		transientRerouted: boolean,
 		apiReroutesLeft: number,
+		lastRefusal: string | undefined,
 	): Promise<GoalResult> {
 		// Plan the route (free query, no tick cost)
 		log.info(`Planning route from ${fromSystemId} to ${this.targetSystemId}`);
@@ -196,9 +197,10 @@ export class LibNavigateToSystem implements LibGoal {
 					// Force a live read: jumps carry no reliable position in the cache, so
 					// re-planning from the stale origin is exactly what this guards against.
 					let freshState = await ctx.refreshState({ force: true });
+					const settledAtOnce = isSettled(freshState);
 					let actualSystemId = freshState.location?.system_id;
 
-					if (!isSettled(freshState)) {
+					if (!settledAtOnce) {
 						// The jump error is very often the server itself saying "you're
 						// mid-transit, wait ~60s and resubmit" — wait that out here
 						// instead of failing the goal, which would just make the caller
@@ -227,12 +229,24 @@ export class LibNavigateToSystem implements LibGoal {
 						);
 					}
 
+					// Refused twice for the same reason, from the same place, with
+					// nothing to wait for: a battle, a hold or a closed gate. Another
+					// try in the same instant only spends the game's rate limit.
+					const refusal =
+						isApiError && settledAtOnce && !isActionPending
+							? `${actualSystemId}>${hopSystemId}:${err.code}`
+							: undefined;
+					if (refusal !== undefined && refusal === lastRefusal) {
+						return failed(`Jump to ${hopSystemId} refused: ${err.message}`, ticksUsed);
+					}
+
 					return this.jumpRoute(
 						ctx,
 						actualSystemId,
 						ticksUsed,
 						transientRerouted || isTransient,
 						isApiError ? apiReroutesLeft - 1 : apiReroutesLeft,
+						refusal,
 					);
 				}
 				throw err;

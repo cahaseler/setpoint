@@ -142,6 +142,7 @@ export interface MiningLoopApiOptions {
 	listPrice?: number;
 	listPrices?: Record<string, number>;
 	retryOnDepleted?: boolean;
+	minFuelReserve?: number;
 	maxIterations?: number;
 	/** What to do once combat resolves — see `combatRecovery` in `@setpoint/protocol`'s `loops.ts`. Defaults to "auto". */
 	combatRecovery?: "auto" | "external" | "none";
@@ -173,6 +174,7 @@ export interface EnhancedMiningLoopApiOptions {
 	listPrice?: number;
 	listPrices?: Record<string, number>;
 	retryOnDepleted?: boolean;
+	minFuelReserve?: number;
 	maxIterations?: number;
 	/** What to do once combat resolves — see `combatRecovery` in `@setpoint/protocol`'s `loops.ts`. Defaults to "auto". */
 	combatRecovery?: "auto" | "external" | "none";
@@ -211,6 +213,7 @@ export interface TradingLoopApiOptions {
 		maxQuantity?: number;
 	}>;
 	refuel?: boolean;
+	minFuelReserve?: number;
 	maxIterations?: number;
 	/** Caller-supplied routes by destination system — see `routesSchema`. */
 	routes?: Routes;
@@ -248,6 +251,7 @@ export interface HaulingLoopApiOptions {
 		}>;
 	};
 	refuel?: boolean;
+	minFuelReserve?: number;
 	maxIterations?: number;
 	/** What to do once combat resolves — see `combatRecovery` in `@setpoint/protocol`'s `loops.ts`. Defaults to "auto". */
 	combatRecovery?: "auto" | "external" | "none";
@@ -350,14 +354,17 @@ export class LoopManager {
 	 * so the change takes effect on the very next iteration without stopping the loop.
 	 * Also updates the display/persistence copy and re-saves config to disk.
 	 *
-	 * The nested `loopOptions` control object (signal, maxIterations, etc.) is excluded
-	 * from patches — those are wired into the loop engine at start and cannot change live.
+	 * The nested `loopOptions` control object (signal, callbacks) is excluded from
+	 * patches: it is wired into the loop engine at start. `maxIterations` is a
+	 * top-level option the engine re-reads every iteration, so it does change live.
 	 *
-	 * Returns the updated LoopStatus, or undefined if no loop is active.
+	 * Returns the updated LoopStatus, or undefined if no loop is active. A loop
+	 * that is stopping counts as inactive: saving its options would bring back
+	 * the config that stopping it deleted.
 	 */
 	patchLoopOptions(playerId: string, patch: Record<string, unknown>): LoopStatus | undefined {
 		const loop = this.loops.get(playerId);
-		if (!loop || loop.result !== undefined) {
+		if (!loop || loop.result !== undefined || loop.stopping) {
 			return undefined;
 		}
 
@@ -453,10 +460,11 @@ export class LoopManager {
 			...(options.retryOnDepleted !== undefined
 				? { retryOnDepleted: options.retryOnDepleted }
 				: {}),
+			...(options.minFuelReserve !== undefined ? { minFuelReserve: options.minFuelReserve } : {}),
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -534,10 +542,11 @@ export class LoopManager {
 			...(options.retryOnDepleted !== undefined
 				? { retryOnDepleted: options.retryOnDepleted }
 				: {}),
+			...(options.minFuelReserve !== undefined ? { minFuelReserve: options.minFuelReserve } : {}),
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -606,10 +615,11 @@ export class LoopManager {
 			...(options.skipMarket !== undefined ? { skipMarket: options.skipMarket } : {}),
 			...(options.cashSource !== undefined ? { cashSource: options.cashSource } : {}),
 			...(options.minCredits !== undefined ? { minCredits: options.minCredits } : {}),
+			...(options.minFuelReserve !== undefined ? { minFuelReserve: options.minFuelReserve } : {}),
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -670,10 +680,11 @@ export class LoopManager {
 			sellStation: options.sellStation,
 			items: options.items,
 			...(options.refuel !== undefined ? { refuel: options.refuel } : {}),
+			...(options.minFuelReserve !== undefined ? { minFuelReserve: options.minFuelReserve } : {}),
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -733,10 +744,11 @@ export class LoopManager {
 			source: options.source,
 			destination: options.destination,
 			...(options.refuel !== undefined ? { refuel: options.refuel } : {}),
+			...(options.minFuelReserve !== undefined ? { minFuelReserve: options.minFuelReserve } : {}),
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -801,7 +813,7 @@ export class LoopManager {
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -872,7 +884,7 @@ export class LoopManager {
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -938,10 +950,12 @@ export class LoopManager {
 			...(options.repairThreshold !== undefined
 				? { repairThreshold: options.repairThreshold }
 				: {}),
+			...(options.fuelThreshold !== undefined ? { fuelThreshold: options.fuelThreshold } : {}),
+			...(options.engagement !== undefined ? { engagement: options.engagement } : {}),
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -1014,7 +1028,7 @@ export class LoopManager {
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 
@@ -1079,7 +1093,7 @@ export class LoopManager {
 			loopOptions: {
 				signal: controller.signal,
 				onIterationComplete: (_iter, result) => recordStep(stepRef, result),
-				...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+				maxIterations: () => options.maxIterations,
 			},
 		};
 

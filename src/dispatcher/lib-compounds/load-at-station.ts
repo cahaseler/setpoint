@@ -84,6 +84,7 @@ export class LibLoadAtStation implements LibGoal {
 			case "market":
 				return [
 					new LibBuyItems({
+						countAboard: true,
 						items: this.options.items.map((item) => ({
 							itemId: item.itemId,
 							maxPrice: item.maxPrice ?? Number.MAX_SAFE_INTEGER,

@@ -26,6 +26,7 @@ import {
 	type HandlerContext,
 	handleAbortAccount,
 	handleAddAccount,
+	handleBattleLogEvents,
 	handleCombatEvents,
 	handleCraftingEvents,
 	handleDashboardData,
@@ -60,6 +61,7 @@ import {
 	handleSetLogLevel,
 	handleStartLoop,
 	handleStopLoop,
+	runBatchGoal,
 } from "../../src/server/handlers.js";
 import { JobManager } from "../../src/server/job-manager.js";
 import type { LoopManager, LoopStatus } from "../../src/server/loop-manager.js";
@@ -4908,5 +4910,129 @@ describe("async fleet submissions claim their leader", () => {
 		expect(res.status).toBe(202);
 		// The durable record is the job, not the transient claim.
 		expect(ctx.claimedAccounts.has("p1")).toBe(false);
+	});
+});
+
+// ── Request bodies, batches and the battle log ───────────────────────
+
+describe("options in the wrong shape", () => {
+	test("goal options sent as a string are refused, not dropped", async () => {
+		for (const handler of [handleExecuteGoal, handleExecuteGoalAsync]) {
+			const account = makeAccount("p1", "Al");
+			const ctx = makeContext({ accounts: [account] });
+			const res = await handler(
+				post({ type: "sell-or-deposit-cargo", options: '{"depositTarget":"faction"}' }),
+				{ playerId: "p1" },
+				ctx,
+			);
+			expect(res.status).toBe(400);
+			expect(ctx.claimedAccounts.size).toBe(0);
+			expect(account.calls).toEqual([]);
+		}
+	});
+
+	test("raw params sent as a string are refused, not dropped", async () => {
+		const account = makeAccount("p1", "Al");
+		const res = await handleRawAction(
+			post({ toolGroup: "spacemolt", action: "travel", params: "belt" }),
+			{ playerId: "p1" },
+			makeContext({ accounts: [account] }),
+		);
+		expect(res.status).toBe(400);
+		expect(account.calls).toEqual([]);
+	});
+
+	test("listPrices given as a JSON string is saved and patched as an object", async () => {
+		const account = makeAccount("p1", "Al");
+		const ctx = makeContext({ accounts: [account] });
+		await handleStartLoop(
+			post({ type: "mining", options: { ...MINING_OPTIONS, listPrices: '{"iron":50}' } }),
+			{ playerId: "p1" },
+			ctx,
+		);
+		expect((ctx.loopManager.saveLoopConfig as ReturnType<typeof mock>).mock.calls[0]?.[2]).toEqual({
+			...MINING_OPTIONS,
+			listPrices: { iron: 50 },
+		});
+
+		const running = makeContext({
+			accounts: [account],
+			loopStatus: { type: "mining", startedAt: "", running: true, options: {} },
+		});
+		await handlePatchLoop(post({ listPrices: '{"iron":60}' }), { playerId: "p1" }, running);
+		expect(running.loopManager.patchLoopOptions).toHaveBeenCalledWith("p1", {
+			listPrices: { iron: 60 },
+		});
+	});
+});
+
+describe("runBatchGoal", () => {
+	const docked = (id: string, name: string): FakeLibManagedAccount =>
+		makeAccount(id, name, {
+			location: { system_id: "sol", poi_id: "s", docked_at: "base" },
+		} as GameState);
+
+	test("frees each ship as it finishes, not when the slowest one does", async () => {
+		const quick = docked("p1", "Al");
+		const slow = docked("p2", "Bo");
+		let finish = (): void => {};
+		const blocked = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		markStateFresh(slow, 0);
+		slow.refresh = async () => {
+			await blocked;
+			return slow.state;
+		};
+		const ctx = makeContext({ accounts: [quick, slow] });
+		const batch = runBatchGoal(ctx, ["p1", "p2"], "ensure-undocked", {});
+		await settle();
+		expect([...ctx.claimedAccounts]).toEqual(["p2"]);
+		finish();
+		const result = await batch;
+		expect(result.summary.total).toBe(2);
+		expect(ctx.claimedAccounts.size).toBe(0);
+	});
+
+	test("one ship named twice reports its one run", async () => {
+		const account = docked("p1", "Al");
+		const ctx = makeContext({ accounts: [account] });
+		const result = await runBatchGoal(ctx, ["p1", "al"], "ensure-undocked", {});
+		expect(Object.keys(result.accounts)).toEqual(["p1"]);
+		expect(result.accounts["p1"]?.success).toBe(true);
+	});
+});
+
+describe("battle log stream", () => {
+	test("sends every page of a finished battle before ending", async () => {
+		const account = new FakeLibManagedAccount({
+			playerId: "p1",
+			username: "Al",
+			handlers: {
+				log: (p) => {
+					const { tick_start, limit } = p as { tick_start: number; limit: number };
+					const from = Math.max(1, tick_start);
+					const ticks = Array.from({ length: 450 }, (_, i) => i + 1).filter(
+						(t) => t >= from && t < from + limit,
+					);
+					return {
+						result: "",
+						structuredContent: {
+							entries: ticks.map((tick) => ({ tick })),
+							status: "completed",
+							has_more: from + limit <= 450,
+						},
+					};
+				},
+			},
+		});
+		const res = handleBattleLogEvents(
+			new Request("http://localhost/?battleId=b1"),
+			{ playerId: "p1" },
+			makeContext({ accounts: [account] }),
+		);
+		const text = await res.text();
+		expect(text.match(/"type":"tick"/g)).toHaveLength(450);
+		expect(text).toContain("battle_completed");
 	});
 });

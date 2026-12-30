@@ -22,7 +22,7 @@ import type { CombatModeStore } from "../combat/combat-mode-store.js";
 import type { ProgressRef } from "../dispatcher/goals.js";
 import type { GoalResult } from "../dispatcher/goals.js";
 import type { FleetOperationResult } from "../dispatcher/goals.js";
-import { fleetOperation } from "../dispatcher/goals.js";
+import { failed, fleetOperation } from "../dispatcher/goals.js";
 import { makeLibGoalContext } from "../dispatcher/lib-goal-context.js";
 import { ensureFleet } from "../fleet/ensure-fleet.js";
 import type { FleetMoveOptions } from "../fleet/fleet-move.js";
@@ -56,12 +56,19 @@ import { type RouteParams, errorResponse, jsonResponse } from "./http.js";
 import type { JobManager } from "./job-manager.js";
 import type {
 	EnhancedMiningLoopApiOptions,
+	ExplorationLoopApiOptions,
+	GuardLoopApiOptions,
 	HaulingLoopApiOptions,
 	LoopManager,
 	LoopStatus,
 	MiningLoopApiOptions,
+	RoamingSalvageLoopApiOptions,
+	SalvageLoopApiOptions,
+	StorageTransferLoopApiOptions,
+	TowSalvageLoopApiOptions,
 	TradingLoopApiOptions,
 } from "./loop-manager.js";
+import { parseLoopOptions, parseLoopPatch } from "./loop-options.js";
 import { rawFailureOutcome } from "./raw-outcome.js";
 import { forgetStorageViews, shareStorageView } from "./storage-view-sharing.js";
 
@@ -494,6 +501,17 @@ export async function handleRegisterAccount(
 // ── Goals ───────────────────────────────────────────────────────────
 
 /**
+ * An optional JSON object from a request body: `{}` when absent, undefined when
+ * it is something else. A caller that sent its options as a string must hear
+ * about it, not have the goal run without them.
+ */
+function optionalObject(value: unknown): Record<string, unknown> | undefined {
+	if (value === undefined || value === null) return {};
+	if (typeof value !== "object" || Array.isArray(value)) return undefined;
+	return value as Record<string, unknown>;
+}
+
+/**
  * The 409 for a ship setpoint is currently flying out of a battle. An account
  * in `"external"` mode is exempt: its driver fights through these goals.
  */
@@ -588,11 +606,11 @@ export async function handleExecuteGoal(
 		return errorResponse(deprecated, 410);
 	}
 
-	const options = typed["options"];
-	const opts: Record<string, unknown> =
-		typeof options === "object" && options !== null && !Array.isArray(options)
-			? (options as Record<string, unknown>)
-			: {};
+	const opts = optionalObject(typed["options"]);
+	if (opts === undefined) {
+		ctx.claimedAccounts.delete(actualId);
+		return errorResponse("options must be a JSON object", 400);
+	}
 
 	let goal: ReturnType<typeof createGoal>;
 	try {
@@ -821,11 +839,11 @@ export async function handleExecuteGoalAsync(
 		return errorResponse(deprecated, 410);
 	}
 
-	const options = typed["options"];
-	const opts: Record<string, unknown> =
-		typeof options === "object" && options !== null && !Array.isArray(options)
-			? (options as Record<string, unknown>)
-			: {};
+	const opts = optionalObject(typed["options"]);
+	if (opts === undefined) {
+		ctx.claimedAccounts.delete(actualId);
+		return errorResponse("options must be a JSON object", 400);
+	}
 
 	let goal: ReturnType<typeof createGoal>;
 	try {
@@ -942,10 +960,8 @@ export async function handleRawAction(
 		return errorResponse("action contains invalid characters", 400);
 	}
 
-	const actionParams: Record<string, unknown> =
-		typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
-			? (rawParams as Record<string, unknown>)
-			: {};
+	const actionParams = optionalObject(rawParams);
+	if (actionParams === undefined) return errorResponse("params must be a JSON object", 400);
 
 	// Normalize tool group: the SpaceMolt API uses "spacemolt_X" prefixes (e.g.
 	// "spacemolt_facility", "spacemolt_market"). Accept short names without the
@@ -1248,6 +1264,7 @@ export async function handlePatchLoop(
 		return errorResponse("No loop running on this account", 409);
 	}
 
+	let applied = patch;
 	// Validate patch keys against the loop's zod partial schema (from
 	// `@setpoint/protocol`, the single source of truth for loop option
 	// shapes) — the patch merges keys verbatim into the persisted config, so
@@ -1269,13 +1286,13 @@ export async function handlePatchLoop(
 		}
 
 		try {
-			loopPatchSchemas[current.type].parse(patch);
+			applied = parseLoopPatch(current.type, patch);
 		} catch (err) {
 			return errorResponse(formatLoopPatchError(err), 400);
 		}
 	}
 
-	const status = ctx.loopManager.patchLoopOptions(playerIdOf(account), patch);
+	const status = ctx.loopManager.patchLoopOptions(playerIdOf(account), applied);
 	if (!status) {
 		return errorResponse("No loop running on this account", 409);
 	}
@@ -1497,14 +1514,14 @@ export async function handleStartLoop(
 		return errorResponse("options must be a JSON object", 400);
 	}
 
-	const opts = options as Record<string, unknown>;
-
 	const actualId = playerIdOf(account);
 
 	// Reject bad options before touching a running loop: a typo must not leave
-	// the ship with no loop at all.
+	// the ship with no loop at all. What passed is also what gets saved, so a
+	// resumed loop runs on the same options as the one started here.
+	let opts: Record<string, unknown>;
 	try {
-		loopSchemas[loopType].parse(opts);
+		opts = parseLoopOptions(loopType, options as Record<string, unknown>);
 	} catch (err) {
 		return errorResponse(formatGoalError(err), 400);
 	}
@@ -1543,41 +1560,37 @@ export async function handleStartLoop(
 	try {
 		let status: LoopStatus;
 
-		// Each branch validates `opts` against the matching zod schema in
-		// `loopSchemas` (from `@setpoint/protocol`) before constructing the
-		// LoopManager options — the schema is the single source of truth for a
-		// loop's option shape, mirroring the goal-registry pattern.
+		// `opts` passed the loop's schema above; the casts only restore the type
+		// each start method declares for it.
 		if (loopType === "mining") {
-			const apiOptions = resolveListPrices(loopSchemas.mining.parse(opts)) as MiningLoopApiOptions;
+			const apiOptions = opts as unknown as MiningLoopApiOptions;
 			status = ctx.loopManager.startMiningLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "enhanced-mining") {
-			const apiOptions = resolveListPrices(
-				loopSchemas["enhanced-mining"].parse(opts),
-			) as EnhancedMiningLoopApiOptions;
+			const apiOptions = opts as unknown as EnhancedMiningLoopApiOptions;
 			status = ctx.loopManager.startEnhancedMiningLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "trading") {
-			const apiOptions = loopSchemas.trading.parse(opts) as TradingLoopApiOptions;
+			const apiOptions = opts as unknown as TradingLoopApiOptions;
 			status = ctx.loopManager.startTradingLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "hauling") {
-			const apiOptions = loopSchemas.hauling.parse(opts) as HaulingLoopApiOptions;
+			const apiOptions = opts as unknown as HaulingLoopApiOptions;
 			status = ctx.loopManager.startHaulingLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "storage-transfer") {
-			const apiOptions = loopSchemas["storage-transfer"].parse(opts);
+			const apiOptions = opts as unknown as StorageTransferLoopApiOptions;
 			status = ctx.loopManager.startStorageTransferLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "salvage") {
-			const apiOptions = loopSchemas.salvage.parse(opts);
+			const apiOptions = opts as unknown as SalvageLoopApiOptions;
 			status = ctx.loopManager.startSalvageLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "roaming-salvage") {
-			const apiOptions = loopSchemas["roaming-salvage"].parse(opts);
+			const apiOptions = opts as unknown as RoamingSalvageLoopApiOptions;
 			status = ctx.loopManager.startRoamingSalvageLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "tow-salvage") {
-			const apiOptions = loopSchemas["tow-salvage"].parse(opts);
+			const apiOptions = opts as unknown as TowSalvageLoopApiOptions;
 			status = ctx.loopManager.startTowSalvageLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "exploration") {
-			const apiOptions = loopSchemas.exploration.parse(opts);
+			const apiOptions = opts as unknown as ExplorationLoopApiOptions;
 			status = ctx.loopManager.startExplorationLoop(actualId, apiOptions, resolveLive);
 		} else if (loopType === "guard") {
-			const apiOptions = loopSchemas.guard.parse(opts);
+			const apiOptions = opts as unknown as GuardLoopApiOptions;
 			status = ctx.loopManager.startGuardLoop(actualId, apiOptions, resolveLive);
 		} else {
 			throw new HttpError(`Unsupported loop type: ${loopType}`, 400);
@@ -1800,33 +1813,6 @@ function formatLoopPatchError(err: unknown): string {
 		return err.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ");
 	}
 	return err instanceof Error ? err.message : "Invalid patch options";
-}
-
-/**
- * Normalize `listPrices` after zod validation: `loopSchemas.mining`/
- * `loopSchemas["enhanced-mining"]` accept either an object of item_id → price
- * or a JSON string of the same (for CLI/form convenience), but
- * `LoopManager.startMiningLoop`/`startEnhancedMiningLoop` only accept the
- * object form. A string value is parsed here; a non-object parse result
- * throws the same validation-style error the old hand-rolled validator did.
- */
-function resolveListPrices<T extends { listPrices?: Record<string, number> | string | undefined }>(
-	validated: T,
-): Omit<T, "listPrices"> & { listPrices?: Record<string, number> } {
-	const { listPrices, ...rest } = validated;
-	if (typeof listPrices !== "string") {
-		return { ...rest, ...(listPrices !== undefined ? { listPrices } : {}) };
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(listPrices);
-	} catch {
-		throw new Error("options.listPrices must be a valid JSON object of item_id → price");
-	}
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-		throw new Error("options.listPrices must be an object of item_id → price");
-	}
-	return { ...rest, listPrices: parsed as Record<string, number> };
 }
 
 // ── Map data endpoints ──────────────────────────────────────────────────────
@@ -2250,8 +2236,12 @@ async function runCancellable<T>(
 	goalType: string,
 	goalOptions: Record<string, unknown>,
 	run: (signal: AbortSignal) => Promise<T>,
+	callerSignal?: AbortSignal,
 ): Promise<T> {
 	const controller = new AbortController();
+	const onCallerGone = (): void => controller.abort();
+	if (callerSignal?.aborted) controller.abort();
+	callerSignal?.addEventListener("abort", onCallerGone, { once: true });
 	const progress: ProgressRef = {
 		goalType,
 		goalOptions,
@@ -2273,12 +2263,16 @@ async function runCancellable<T>(
 	try {
 		return await promise;
 	} finally {
+		callerSignal?.removeEventListener("abort", onCallerGone);
 		releaseExecutingGoal(ctx.executingGoals, playerId, entry);
 	}
 }
 
 /** How often the battle-log tail asks for new ticks. One game tick. */
 const BATTLE_LOG_POLL_MS = 10_000;
+
+/** The most ticks the game returns per battle-log page. */
+const BATTLE_LOG_PAGE_SIZE = 200;
 
 /**
  * Stream a battle's tick-by-tick log as Server-Sent Events.
@@ -2328,6 +2322,9 @@ export function handleBattleLogEvents(
 			 * every ten seconds forever.
 			 */
 			const finish = (payload: unknown): void => {
+				// The client may have left while a poll was in flight, which already
+				// closed the stream.
+				if (closed) return;
 				send(payload);
 				closed = true;
 				if (timer) clearInterval(timer);
@@ -2335,7 +2332,11 @@ export function handleBattleLogEvents(
 				controller.close();
 			};
 
+			let polling = false;
 			const poll = async (): Promise<void> => {
+				// A slow poll must not overlap the next: both would send the same ticks.
+				if (polling || closed) return;
+				polling = true;
 				try {
 					const live = ctx.manager.getByPlayerId(actualId);
 					if (!live) {
@@ -2350,19 +2351,25 @@ export function handleBattleLogEvents(
 						if (battleId === undefined) return;
 					}
 
-					const response = await live.commands.spacemolt_battle.log({
-						id: battleId,
-						tick_start: cursor,
-					});
-					const body = response.structuredContent as
-						| { entries?: Array<{ tick?: number }>; status?: string }
-						| undefined;
-
-					for (const entry of body?.entries ?? []) {
-						send({ type: "tick", battleId, entry });
-						if (typeof entry.tick === "number" && entry.tick >= cursor) {
-							cursor = entry.tick + 1;
+					let body: { entries?: Array<{ tick?: number }>; status?: string } | undefined;
+					let more = true;
+					while (more && !closed) {
+						const from = cursor;
+						const page = (
+							await live.commands.spacemolt_battle.log({
+								id: battleId,
+								tick_start: cursor,
+								limit: BATTLE_LOG_PAGE_SIZE,
+							})
+						).structuredContent as (typeof body & { has_more?: boolean }) | undefined;
+						body = page;
+						for (const entry of page?.entries ?? []) {
+							send({ type: "tick", battleId, entry });
+							if (typeof entry.tick === "number" && entry.tick >= cursor) {
+								cursor = entry.tick + 1;
+							}
 						}
+						more = page?.has_more === true && cursor > from;
 					}
 
 					if (body?.status === "completed") {
@@ -2374,6 +2381,8 @@ export function handleBattleLogEvents(
 					// then actually stop, rather than re-querying the game every tick
 					// on behalf of a fight that is over.
 					finish({ type: "error", message: errorMessage(err) });
+				} finally {
+					polling = false;
 				}
 			};
 
@@ -2571,12 +2580,18 @@ export async function handleEnsureFleet(
 			return errorResponse("members is required (array of player ids or usernames)", 400);
 		}
 
-		const result = await runCancellable(ctx, leaderId, "ensure-fleet", { members }, (signal) =>
-			ensureFleet(
-				makeLibGoalContext(resolveLiveAccount(ctx, leaderId), signal),
-				makeFleetAccess(ctx as unknown as FleetAccessDeps),
-				{ members: members as string[] },
-			),
+		const result = await runCancellable(
+			ctx,
+			leaderId,
+			"ensure-fleet",
+			{ members },
+			(signal) =>
+				ensureFleet(
+					makeLibGoalContext(resolveLiveAccount(ctx, leaderId), signal),
+					makeFleetAccess(ctx as unknown as FleetAccessDeps),
+					{ members: members as string[] },
+				),
+			req.signal,
 		);
 		return jsonResponse(result);
 	} catch (err) {
@@ -2631,6 +2646,7 @@ export async function handleFleetMove(
 					makeFleetAccess(ctx as unknown as FleetAccessDeps),
 					moveOptions,
 				),
+			req.signal,
 		);
 		return jsonResponse(result);
 	} catch (err) {
@@ -2712,9 +2728,9 @@ export async function runBatchGoal(
 	signal?: AbortSignal,
 ): Promise<FleetOperationResult> {
 	const accounts: Record<string, GoalResult> = {};
-	const claimed: string[] = [];
+	const started = new Set<string>();
 
-	const runOne = async (idOrName: string): Promise<[string, GoalResult]> => {
+	const runOne = async (idOrName: string): Promise<[string, GoalResult] | undefined> => {
 		if (signal?.aborted === true) {
 			return [
 				idOrName,
@@ -2729,6 +2745,10 @@ export async function runBatchGoal(
 			];
 		}
 		const playerId = playerIdOf(account);
+		// The same ship named twice, by id and by name: its one run answers for
+		// both, rather than the second reporting it busy with the first.
+		if (started.has(playerId)) return undefined;
+		started.add(playerId);
 
 		const busy = makeFleetAccess(ctx as unknown as FleetAccessDeps).busyReason(playerId);
 		if (busy !== undefined) {
@@ -2741,21 +2761,20 @@ export async function runBatchGoal(
 			];
 		}
 		ctx.claimedAccounts.add(playerId);
-		claimed.push(playerId);
 
 		try {
 			const goalOptions = (options ?? {}) as Record<string, unknown>;
 			const goal = createGoal(type, goalOptions);
 			const resolveMember = resolveLiveAccount(ctx, playerId);
 			const result = await runCancellable(ctx, playerId, type, goalOptions, (perAccount) =>
-				withAccountLogging(resolveMember, () =>
-					goal.execute(
-						makeLibGoalContext(
-							resolveMember,
-							signal === undefined ? perAccount : anySignal([signal, perAccount]),
-						),
-					),
-				),
+				withAccountLogging(resolveMember, async () => {
+					const either = signal === undefined ? perAccount : anySignal([signal, perAccount]);
+					const memberCtx = makeLibGoalContext(resolveMember, either);
+					// Live only if the cache is stale, as for a single goal.
+					await memberCtx.refreshState();
+					if (either.aborted) return failed("aborted", 0);
+					return goal.execute(memberCtx);
+				}),
 			);
 			return [playerId, result];
 		} catch (err) {
@@ -2764,18 +2783,14 @@ export async function runBatchGoal(
 				playerId,
 				{ success: false, message: errorMessage(err), alreadySatisfied: false, ticksUsed: 0 },
 			];
+		} finally {
+			// Freed as each ship finishes, not when the slowest one does.
+			ctx.claimedAccounts.delete(playerId);
 		}
 	};
 
-	try {
-		const settled = await Promise.all(playerIds.map(runOne));
-		for (const [id, result] of settled) {
-			accounts[id] = result;
-		}
-	} finally {
-		for (const id of claimed) {
-			ctx.claimedAccounts.delete(id);
-		}
+	for (const entry of await Promise.all(playerIds.map(runOne))) {
+		if (entry !== undefined) accounts[entry[0]] = entry[1];
 	}
 
 	const ticks = Object.values(accounts).reduce((sum, r) => sum + r.ticksUsed, 0);
@@ -2795,7 +2810,11 @@ export async function handleBatchGoal(
 	}
 	const parsed = parseBatchBody(body);
 	if ("error" in parsed) return errorResponse(parsed.error, 400);
-	return jsonResponse(await runBatchGoal(ctx, parsed.playerIds, parsed.type, parsed.options));
+	// A caller that hung up gets no answer, so the work stops with it, as a sync
+	// goal's does. The async route is for work that should outlive the request.
+	return jsonResponse(
+		await runBatchGoal(ctx, parsed.playerIds, parsed.type, parsed.options, req.signal),
+	);
 }
 
 /**

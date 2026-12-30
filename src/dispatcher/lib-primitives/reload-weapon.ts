@@ -170,7 +170,7 @@ export class LibReloadWeapon implements LibGoal {
 	async execute(ctx: LibGoalContext): Promise<GoalResult> {
 		const weapon = (ctx.state.modules ?? []).find(
 			(m) => (m as { module_id?: string }).module_id === this.options.moduleId,
-		) as { magazine_size?: number; current_ammo?: number } | undefined;
+		) as { magazine_size?: number; current_ammo?: number; loaded_ammo_id?: string } | undefined;
 
 		if (weapon === undefined) {
 			return failed(`Weapon ${this.options.moduleId} is not installed`, 0);
@@ -178,7 +178,11 @@ export class LibReloadWeapon implements LibGoal {
 		if (weapon.magazine_size === undefined) {
 			return failed(`Module ${this.options.moduleId} does not take ammo`, 0);
 		}
-		if ((weapon.current_ammo ?? 0) >= weapon.magazine_size) {
+		const wrongAmmo =
+			this.options.ammoItemId !== undefined &&
+			weapon.loaded_ammo_id !== undefined &&
+			weapon.loaded_ammo_id !== this.options.ammoItemId;
+		if (!wrongAmmo && (weapon.current_ammo ?? 0) >= weapon.magazine_size) {
 			return alreadySatisfied(
 				`Weapon ${this.options.moduleId} already full (${weapon.current_ammo}/${weapon.magazine_size})`,
 			);

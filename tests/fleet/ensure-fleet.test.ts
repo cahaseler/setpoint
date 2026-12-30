@@ -300,3 +300,47 @@ describe("ensureFleet correctness guards", () => {
 		expect((result.context?.["fleet"] as { sizeAfter: number }).sizeAfter).toBe(2);
 	});
 });
+
+describe("ensureFleet members and aborts", () => {
+	test("keeps a member named by username that setpoint isn't connected to", async () => {
+		const leader = leaderAccount({
+			in_fleet: true,
+			is_leader: true,
+			members: [
+				{ player_id: "leader", username: "Lead", is_leader: true },
+				{ player_id: "id-alpha", username: "Alpha", is_leader: false },
+			],
+		});
+		const result = await ensureFleet(
+			makeLibGoalContext(leader),
+			{ ...access({}), resolve: () => undefined },
+			{ members: ["alpha"] },
+		);
+		expect(leader.calls.some((c) => c.action === "kick")).toBe(false);
+		expect(result.success).toBe(true);
+	});
+
+	test("an abort stops the invites and reports the rest as aborted", async () => {
+		const controller = new AbortController();
+		const leader = leaderAccount();
+		const first = new FakeLibGoalAccount(
+			{ location: AT_ARENA },
+			{
+				accept: () => {
+					controller.abort();
+					return fakeMutationResult("accept");
+				},
+			},
+		);
+		const result = await ensureFleet(
+			makeLibGoalContext(leader, controller.signal),
+			access({ first, second: memberAccount(), third: memberAccount() }),
+			{ members: ["first", "second", "third"] },
+		);
+		expect(leader.calls.filter((c) => c.action === "invite")).toHaveLength(1);
+		expect(result.subjects.filter((s) => s.message === "aborted").map((s) => s.id)).toEqual([
+			"second",
+			"third",
+		]);
+	});
+});

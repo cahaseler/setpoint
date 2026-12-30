@@ -1,27 +1,11 @@
-import { CatalogCache, httpBaseFromWs } from "@spacemolt/lib";
+import type { CatalogCache } from "@spacemolt/lib";
 import { createLogger } from "../../util/logger.js";
 import type { IterationResult, LoopResult } from "../goals.js";
+import { getItemCatalog } from "../item-catalog.js";
 import { LibPrepareAtStation } from "../lib-compounds/prepare-at-station.js";
 import type { LibGoalContext } from "../lib-goal-context.js";
 
 const log = createLogger("loop:mining");
-
-// setpoint never overrides the game server's WS URL (see CLAUDE.md), so this
-// matches @spacemolt/lib's own default for deriving the catalog's HTTP origin.
-const GAME_HTTP_BASE_URL = httpBaseFromWs("wss://game.spacemolt.com/ws/v2");
-
-let catalogPromise: Promise<CatalogCache> | undefined;
-
-/** Fetches (and caches for the process lifetime) the static item catalog — resource extraction requirements don't change without a server release. */
-function getCatalog(): Promise<CatalogCache> {
-	catalogPromise ??= CatalogCache.load(GAME_HTTP_BASE_URL);
-	return catalogPromise;
-}
-
-/** Test-only: clears the cached catalog so a test can control the next fetch. */
-export function resetResourceCatalogForTests(): void {
-	catalogPromise = undefined;
-}
 
 function harvesterModulePrefix(extractedBy: "gas" | "ice"): string {
 	return extractedBy === "gas" ? "gas_harvester_" : "ice_harvester_";
@@ -114,7 +98,7 @@ export async function checkHarvesterForPoi(
 
 	let catalog: CatalogCache;
 	try {
-		catalog = await getCatalog();
+		catalog = await getItemCatalog();
 	} catch (err) {
 		log.debug(
 			`Item catalog unavailable (${err instanceof Error ? err.message : String(err)}) — skipping harvester precheck`,

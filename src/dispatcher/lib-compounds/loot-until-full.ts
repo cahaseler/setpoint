@@ -1,11 +1,15 @@
-import type { LootWreckResponse } from "@spacemolt/lib";
+import type { LootWreckAllResponse } from "@spacemolt/lib";
 import { SpacemoltError } from "@spacemolt/lib";
 import { createLogger } from "../../util/logger.js";
 import type { GoalResult } from "../goals.js";
 import { alreadySatisfied, failed, succeeded } from "../goals.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
+import { describeSkipped, lootedNothing } from "./loot-result.js";
 
 const log = createLogger("goal:loot-until-full");
+
+/** How the result starts when the game refused more loot because the hold has no room for it. */
+export const CARGO_FULL_MESSAGE = "Cargo full after";
 
 /** Options for the LootUntilFull compound goal. */
 export interface LootUntilFullOptions {
@@ -28,7 +32,8 @@ export interface LootUntilFullOptions {
  * Prerequisites: must NOT be docked (must be in space at a salvage location).
  *
  * Queries available wrecks first and skips any with empty cargo lists.
- * Iterates through each wreck, calling loot() until wreck_empty or cargo full.
+ * Iterates through each wreck, calling loot() until it is empty, nothing left
+ * on it can be taken, or cargo is full.
  * Each loot() call costs 1 tick.
  */
 export class LibLootUntilFull implements LibGoal {
@@ -86,13 +91,17 @@ export class LibLootUntilFull implements LibGoal {
 				try {
 					const lootResponse = await ctx.account.commands.spacemolt_salvage.loot({ id: wreck.id });
 					ticksUsed++;
-					const loot = lootResponse.delta.details as LootWreckResponse | undefined;
+					const loot = lootResponse.delta.details as LootWreckAllResponse | undefined;
 					wreckEmpty = loot?.wreck_empty ?? false;
+					if (loot !== undefined && !wreckEmpty && lootedNothing(loot)) {
+						log.info(`Leaving wreck ${wreck.id}: ${describeSkipped(loot)}`);
+						break;
+					}
 				} catch (err) {
 					if (err instanceof SpacemoltError) {
 						if (err.code === "cargo_full") {
 							log.info(`Loot rejected (cargo full): ${err.message}`);
-							return succeeded(`Cargo full after ${ticksUsed} loot attempt(s)`, ticksUsed);
+							return succeeded(`${CARGO_FULL_MESSAGE} ${ticksUsed} loot attempt(s)`, ticksUsed);
 						}
 						log.warn(`Loot failed: ${err.message}`);
 						return failed(`Loot failed: ${err.message}`, ticksUsed);

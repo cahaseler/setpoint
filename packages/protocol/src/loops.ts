@@ -15,6 +15,8 @@ const maxIterations = z.number().optional();
 const depositTarget = z.enum(["personal", "faction"]).optional();
 const cashSource = z.literal("faction").optional();
 const minCredits = z.number().optional();
+/** Fuel units to keep in the tank beyond what each leg is estimated to cost. */
+const minFuelReserve = z.number().nonnegative().optional();
 /**
  * What to do once combat resolves and the loop's in-progress work has been
  * interrupted: "auto" runs a built-in recovery (dock at the loop's own safe
@@ -46,6 +48,7 @@ export const loopSchemas = {
 		listPrice: z.number().optional(),
 		listPrices,
 		retryOnDepleted: z.boolean().optional(),
+		minFuelReserve,
 		maxIterations,
 		combatRecovery,
 		routes,
@@ -69,6 +72,7 @@ export const loopSchemas = {
 		listPrice: z.number().optional(),
 		listPrices,
 		retryOnDepleted: z.boolean().optional(),
+		minFuelReserve,
 		maxIterations,
 		combatRecovery,
 		routes,
@@ -87,6 +91,7 @@ export const loopSchemas = {
 		skipMarket: z.boolean().optional(),
 		cashSource,
 		minCredits,
+		minFuelReserve,
 		maxIterations,
 		routes,
 	}),
@@ -97,7 +102,7 @@ export const loopSchemas = {
 		homeBaseId: z.string(),
 		allowLawless: z.boolean().optional(),
 		fullThreshold: z.number().optional(),
-		minFuelReserve: z.number().optional(),
+		minFuelReserve,
 		repair: z.boolean().optional(),
 		depositTarget,
 		cashSource,
@@ -142,6 +147,7 @@ export const loopSchemas = {
 			)
 			.min(1),
 		refuel: z.boolean().optional(),
+		minFuelReserve,
 		maxIterations,
 		routes,
 	}),
@@ -183,6 +189,7 @@ export const loopSchemas = {
 				path: ["targetPlayer"],
 			}),
 		refuel: z.boolean().optional(),
+		minFuelReserve,
 		maxIterations,
 		combatRecovery,
 		routes,
@@ -203,7 +210,7 @@ export const loopSchemas = {
 		stationPoiId: z.string(),
 		baseId: z.string(),
 		allowLawless: z.boolean().optional(),
-		minFuelReserve: z.number().optional(),
+		minFuelReserve,
 		repairThreshold: z.number().optional(),
 		survey: z.boolean().optional(),
 		minSubmittedAtTick: z.number().optional(),
@@ -221,6 +228,8 @@ export const loopSchemas = {
 		cashSource,
 		minCredits,
 		repairThreshold: z.number().optional(),
+		/** Go home to refuel when the tank drops below this percentage. */
+		fuelThreshold: z.number().optional(),
 		maxIterations,
 		routes,
 	}),

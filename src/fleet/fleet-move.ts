@@ -78,7 +78,10 @@ export async function fleetMove(
 	const status = await fleetStatus(leader);
 	const memberIds = (status.members ?? []).filter((m) => !m.is_leader).map((m) => m.player_id);
 
-	const leaderResult = await moveLeader(leader, settle);
+	const leaderTravel = await flyLeader(leader, settle);
+	const leaderResult = leaderTravel.success
+		? await settleLeader(leader, settle, leaderTravel.ticksUsed)
+		: leaderTravel;
 	// Keyed by player_id like every other entry: a caller diffing this map
 	// against its own roster must not find a row named "leader" matching nothing.
 	// Prefer our own account's player id: FleetStatusResponse.leader is a bare
@@ -86,8 +89,9 @@ export async function fleetMove(
 	const leaderId = leader.state.player?.id ?? status.leader ?? "leader";
 	const accounts: Record<string, GoalResult> = { [leaderId]: leaderResult };
 
-	if (!leaderResult.success) {
-		// Members are not asked to arrive somewhere the leader never reached.
+	if (!leaderTravel.success) {
+		// Members are not asked to arrive somewhere the leader never reached. A
+		// leader that arrived but couldn't dock or refuel still brought them along.
 		for (const id of memberIds) {
 			accounts[id] = failed(`leader_did_not_arrive: ${leaderResult.message}`, 0);
 		}
@@ -120,14 +124,22 @@ interface SettleOptions {
 	repair: boolean;
 }
 
-async function moveLeader(leader: LibGoalContext, options: SettleOptions): Promise<GoalResult> {
+async function flyLeader(leader: LibGoalContext, options: SettleOptions): Promise<GoalResult> {
 	const navigate = await new LibNavigateToSystem(options.systemId).execute(leader);
 	if (!navigate.success) return navigate;
 
 	const toPoi = await new LibGoToPoi(options.poiId).execute(leader);
-	if (!toPoi.success) return toPoi;
+	const ticksUsed = navigate.ticksUsed + toPoi.ticksUsed;
+	return { ...toPoi, ticksUsed };
+}
 
-	let ticks = navigate.ticksUsed + toPoi.ticksUsed;
+/** Dock, refuel and repair the leader once it has arrived. */
+async function settleLeader(
+	leader: LibGoalContext,
+	options: SettleOptions,
+	travelTicks: number,
+): Promise<GoalResult> {
+	let ticks = travelTicks;
 
 	if (options.baseId !== undefined) {
 		const dock = await new LibDockAt(options.baseId).execute(leader);
@@ -187,6 +199,11 @@ async function settleMember(
 			0,
 		);
 	}
+
+	// The wait can last minutes, and nothing reserves a member meanwhile.
+	if (leaderSignal?.aborted) return failed("aborted", 0);
+	const busyNow = access.busyReason(playerId);
+	if (busyNow !== undefined) return failed(busyNow, 0);
 
 	// A fleet operation runs under the leader's log subject; name the member
 	// for the work done on its own ship.

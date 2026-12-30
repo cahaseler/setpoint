@@ -1,11 +1,13 @@
 import { createLogger } from "../../util/logger.js";
 import type { GoalResult } from "../goals.js";
+import { failed } from "../goals.js";
 import { LibPrepareAtStation } from "../lib-compounds/prepare-at-station.js";
 import type { PrepareAtStationOptions } from "../lib-compounds/prepare-at-station.js";
 import { LibSellAtStation } from "../lib-compounds/sell-at-station.js";
 import type { SellAtStationOptions } from "../lib-compounds/sell-at-station.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
 import { runLibSequence } from "../lib-sequence.js";
+import { suppliedRouteFuel } from "../route-cost.js";
 import { LibFuelRouteGuard } from "./fuel-route-guard.js";
 
 const log = createLogger("loop:mining");
@@ -13,6 +15,8 @@ const log = createLogger("loop:mining");
 export interface MiningIterationOptions {
 	/** Name used in logs and step results (e.g. "mining-iteration", "enhanced-mining-iteration"). */
 	iterationName: string;
+	/** System containing the mining target. */
+	miningSystemId: string;
 	/**
 	 * POI ID of the mining target (belt, salvage site, etc.) — passed to find_route()
 	 * so the fuel estimate includes intra-system travel to the belt, not just jumps.
@@ -66,17 +70,11 @@ export class LibMiningIteration implements LibGoal {
 		// find_route() with the belt POI ID gives estimated_fuel that includes both
 		// the inter-system jumps AND intra-system travel to the belt, matching what
 		// the ship will actually consume. The return trip is approximated as
-		// fuel_per_jump * total_jumps (symmetric route assumption).
+		// fuel_per_jump * total_jumps (symmetric route assumption). A leg with a
+		// caller-supplied route is costed by that route instead.
 		const state = await ctx.refreshState();
 		const currentFuel = state.ship?.fuel ?? 0;
-		const routeResult = await ctx.account.commands.spacemolt.find_route({
-			id: this.options.miningPoiId,
-		});
-		const route = routeResult.structuredContent;
-		const fuelNeeded =
-			(route?.estimated_fuel ?? 0) +
-			(route?.fuel_per_jump ?? 0) * (route?.total_jumps ?? 0) +
-			this.options.minFuelReserve;
+		const fuelNeeded = await this.roundTripFuel(ctx);
 
 		let extraTicks = 0;
 
@@ -91,6 +89,19 @@ export class LibMiningIteration implements LibGoal {
 			if (!prepResult.success) {
 				return { ...prepResult, ticksUsed: extraTicks };
 			}
+			// A refuel that fell short (no credits, a dry station) is not an error
+			// to prepare-at-station. Leaving anyway would strand the ship at the
+			// belt with a full hold, so stay docked, where a retry can still help.
+			// A full tank is let go: there is nothing more to add to it.
+			const ship = ctx.state.ship;
+			const fuel = ship?.fuel ?? 0;
+			const needed = await this.roundTripFuel(ctx);
+			if (fuel < needed && fuel < (ship?.max_fuel ?? 0)) {
+				return failed(
+					`Not enough fuel for the mining round trip after refueling: have ${fuel}, need ${needed}`,
+					extraTicks,
+				);
+			}
 		}
 
 		const iterResult = await runLibSequence(
@@ -103,6 +114,7 @@ export class LibMiningIteration implements LibGoal {
 				// instead of departing prevents stranding mid-route with a full hold.
 				new LibFuelRouteGuard({
 					name: "fuel-route-guard",
+					destinationSystemId: this.options.sellOptions.systemId,
 					destinationPoiId: this.options.sellOptions.stationPoiId,
 					minFuelReserve: this.options.minFuelReserve,
 				}),
@@ -111,5 +123,23 @@ export class LibMiningIteration implements LibGoal {
 			ctx,
 		);
 		return { ...iterResult, ticksUsed: extraTicks + iterResult.ticksUsed };
+	}
+
+	/** Fuel to reach the mining target and come back, with the reserve on top. */
+	private async roundTripFuel(ctx: LibGoalContext): Promise<number> {
+		const response = await ctx.account.commands.spacemolt.find_route({
+			id: this.options.miningPoiId,
+		});
+		const route = response.structuredContent;
+		const perJump = route?.fuel_per_jump ?? 0;
+		const { miningSystemId, minFuelReserve } = this.options;
+		const outbound =
+			suppliedRouteFuel(ctx, miningSystemId, ctx.state.location?.system_id, perJump) ??
+			route?.estimated_fuel ??
+			0;
+		const back =
+			suppliedRouteFuel(ctx, this.options.sellOptions.systemId, miningSystemId, perJump) ??
+			perJump * (route?.total_jumps ?? 0);
+		return outbound + back + minFuelReserve;
 	}
 }

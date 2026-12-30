@@ -1,3 +1,4 @@
+import type { GameState } from "@spacemolt/lib";
 import { SpacemoltError } from "@spacemolt/lib";
 import { createLogger } from "../../util/logger.js";
 import { sendThroughCustoms } from "../customs-hold.js";
@@ -72,7 +73,7 @@ export class LibDockAt implements LibGoal {
 			);
 		} catch (err) {
 			if (err instanceof SpacemoltError && err.code === "already_docked") {
-				return alreadySatisfied("Already docked");
+				return (await this.wrongBase(ctx)) ?? alreadySatisfied("Already docked");
 			}
 			if (err instanceof SpacemoltError && err.code === "mutation_timeout") {
 				// The ack means this dock WAS queued — only its outcome frame
@@ -90,6 +91,22 @@ export class LibDockAt implements LibGoal {
 			throw err;
 		}
 
-		return succeeded(`Docked at ${this.targetBaseId}`, 1);
+		return (await this.wrongBase(ctx)) ?? succeeded(`Docked at ${this.targetBaseId}`, 1);
+	}
+
+	/**
+	 * The failure for a ship that is docked, but somewhere else: `dock` takes no
+	 * target, it uses whatever station is at the current POI. A target naming the
+	 * POI rather than its base is taken to mean that station.
+	 */
+	private async wrongBase(ctx: LibGoalContext): Promise<GoalResult | undefined> {
+		const elsewhere = (location: GameState["location"]): boolean =>
+			location?.docked_at !== undefined &&
+			location.docked_at !== this.targetBaseId &&
+			location.poi_id !== this.targetBaseId;
+		if (!elsewhere(ctx.state.location)) return undefined;
+		const live = await ctx.refreshState({ force: true });
+		if (!elsewhere(live.location)) return undefined;
+		return failed(`Docked at ${live.location?.docked_at}, not ${this.targetBaseId}`, 1);
 	}
 }

@@ -19,6 +19,17 @@ export const MINING_DEPLETION_CODES: ReadonlySet<string> = new Set([
 	"no_resources",
 ]);
 
+/**
+ * The game's explanation when a mine() ran but a fitted extraction filter
+ * rejected every deposit, or undefined when it mined normally. Such a cycle
+ * never yields anything, so repeating it is pointless.
+ */
+export function filteredMineMessage(details: unknown): string | undefined {
+	const response = details as { kind?: string; message?: string } | undefined;
+	if (response?.kind !== "filtered") return undefined;
+	return `Nothing here gets past the fitted extraction filter: ${response.message ?? "no details"}`;
+}
+
 const DEPLETION_MARKER = "[mining-depleted]";
 
 /**

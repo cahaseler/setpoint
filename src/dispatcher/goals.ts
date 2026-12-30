@@ -45,8 +45,11 @@ export interface ProgressRef {
 export interface LoopOptions {
 	/** AbortSignal for external cancellation. */
 	signal?: AbortSignal;
-	/** Maximum iterations before stopping. Defaults to Infinity. */
-	maxIterations?: number;
+	/**
+	 * Maximum iterations before stopping. Defaults to Infinity. A function is
+	 * asked before every iteration, so the limit can change while the loop runs.
+	 */
+	maxIterations?: number | (() => number | undefined);
 	/**
 	 * Called before each iteration with iteration number and current state.
 	 * Return false to stop the loop.

@@ -31,7 +31,7 @@ export interface EnhancedMiningLoopOptions {
 	maxAttempts?: number;
 	/** Max jettison-then-mine cycles per run. */
 	maxJettisonRounds?: number;
-	/** Whether to repair hull at the sell station each iteration. Defaults to false. */
+	/** Whether to repair hull at the sell station each iteration. Defaults to true. */
 	repair?: boolean;
 	/** Where to deposit unsold cargo items. Defaults to "personal". */
 	depositTarget?: "personal" | "faction";
@@ -122,6 +122,7 @@ export async function runEnhancedMiningLoop(
 		const phase = depletedPhase === "selling" ? "selling" : "mining";
 		const iteration = new LibMiningIteration({
 			iterationName: "enhanced-mining-iteration",
+			miningSystemId: options.miningSystemId,
 			miningPoiId: options.beltPoiId,
 			runGoal: new LibEnhancedMiningRun({
 				systemId: options.miningSystemId,

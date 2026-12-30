@@ -13,17 +13,30 @@ describe("LibTowWreck", () => {
 		expect(account.calls[0]).toEqual({ action: "tow", params: { id: "wreck-1" } });
 	});
 
-	test("already-towing error resolves as already satisfied", async () => {
-		const account = new FakeLibGoalAccount(
-			{},
-			{
-				tow: () => {
-					throw new SpacemoltError("already_towing", "You are already towing a wreck");
+	test("an already-towing error is satisfied only by the right wreck", async () => {
+		const towing = async (wreckId: string) => {
+			const account = new FakeLibGoalAccount(
+				{},
+				{
+					tow: () => {
+						throw new SpacemoltError("already_towing", "You are already towing a wreck");
+					},
 				},
-			},
-		);
+			);
+			account.refreshReturns = { player: { towing_wreck_id: wreckId } };
+			return new LibTowWreck("wreck-1").execute(makeLibGoalContext(account));
+		};
+		expect((await towing("wreck-1")).alreadySatisfied).toBe(true);
+		const other = await towing("wreck-2");
+		expect(other.success).toBe(false);
+		expect(other.message).toContain("already towing wreck-2");
+	});
+
+	test("does not send a tow while another wreck is attached", async () => {
+		const account = new FakeLibGoalAccount({ player: { towing_wreck_id: "wreck-2" } });
 		const result = await new LibTowWreck("wreck-1").execute(makeLibGoalContext(account));
-		expect(result.alreadySatisfied).toBe(true);
+		expect(result.success).toBe(false);
+		expect(account.calls).toEqual([]);
 	});
 
 	test("no tow-rig module fails as a permanent precondition failure", async () => {

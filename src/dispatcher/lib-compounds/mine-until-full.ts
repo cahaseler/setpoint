@@ -5,7 +5,11 @@ import { alreadySatisfied, failed, succeeded } from "../goals.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
 import type { LocationWaitOptions } from "../wait-for-location.js";
 import { waitForLocation } from "../wait-for-location.js";
-import { MINING_DEPLETION_CODES, formatDepletionMessage } from "./mining-error-codes.js";
+import {
+	MINING_DEPLETION_CODES,
+	filteredMineMessage,
+	formatDepletionMessage,
+} from "./mining-error-codes.js";
 
 const log = createLogger("goal:mine-until-full");
 
@@ -60,6 +64,7 @@ export class LibMineUntilFull implements LibGoal {
 
 		let ticksUsed = 0;
 		let currentState = ctx.state;
+		let filtered: string | undefined;
 
 		while (ticksUsed < maxAttempts) {
 			// Check for external cancellation between attempts — mining runs can
@@ -73,7 +78,7 @@ export class LibMineUntilFull implements LibGoal {
 			);
 
 			try {
-				await ctx.account.commands.spacemolt.mine();
+				filtered = filteredMineMessage((await ctx.account.commands.spacemolt.mine()).delta.details);
 				ticksUsed++;
 			} catch (err) {
 				if (!(err instanceof SpacemoltError)) throw err;
@@ -117,7 +122,9 @@ export class LibMineUntilFull implements LibGoal {
 				}
 
 				try {
-					await ctx.account.commands.spacemolt.mine();
+					filtered = filteredMineMessage(
+						(await ctx.account.commands.spacemolt.mine()).delta.details,
+					);
 					ticksUsed++;
 				} catch (retryErr) {
 					if (retryErr instanceof SpacemoltError && MINING_DEPLETION_CODES.has(retryErr.code)) {
@@ -128,6 +135,11 @@ export class LibMineUntilFull implements LibGoal {
 					log.warn(`Mine rejected on retry: ${msg}`);
 					return failed(`Mine rejected: ${msg}`, ticksUsed);
 				}
+			}
+
+			if (filtered !== undefined) {
+				log.warn(filtered);
+				return failed(filtered, ticksUsed);
 			}
 
 			// The mine delta has been applied to the push-fed cache, so the fresh

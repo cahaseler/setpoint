@@ -1,0 +1,2 @@
+[test]
+preload = ["./tests/helpers/no-game-server.ts"]

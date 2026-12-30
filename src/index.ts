@@ -4,6 +4,7 @@ import type {
 	CombatEnvelope,
 	CombatNotificationType,
 	CraftingUpdateEvent,
+	LoopType,
 	MarketUpdateEnvelope,
 	MarketUpdateEvent,
 	ObservationUpdateEnvelope,
@@ -42,6 +43,7 @@ import { startServer } from "./server/index.js";
 import type { JobManager } from "./server/job-manager.js";
 import { startJobPruner } from "./server/job-pruner.js";
 import { LoopManager } from "./server/loop-manager.js";
+import { parseLoopOptions } from "./server/loop-options.js";
 import { makeProjectingOnStateChange } from "./state/attach-projector.js";
 import { CraftingEventsStore } from "./state/crafting-events-store.js";
 import { createDatabase } from "./state/database.js";
@@ -719,7 +721,7 @@ export function resumeLoopConfig(
 				opts: Record<string, unknown>,
 				resolveAccount: () => LibManagedAccount,
 			) => unknown
-		)(config.playerId, config.options, () => {
+		)(config.playerId, parseLoopOptions(config.type as LoopType, config.options), () => {
 			const live = manager.getByPlayerId(config.playerId);
 			if (!live) {
 				throw new Error(`Account ${config.playerId} is no longer connected`);

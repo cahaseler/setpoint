@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { SpacemoltError } from "@spacemolt/lib";
 import { makeLibGoalContext } from "../../src/dispatcher/lib-goal-context.js";
 import type { FleetAccess } from "../../src/fleet/fleet-access.js";
 import { fleetMove } from "../../src/fleet/fleet-move.js";
-import { FakeLibGoalAccount, fakeMutationResult } from "../dispatcher/lib-fakes.js";
+import {
+	type FakeCommandHandlers,
+	FakeLibGoalAccount,
+	fakeMutationResult,
+} from "../dispatcher/lib-fakes.js";
 
 const DEST = { system_id: "keelbreak", poi_id: "arena", in_transit: false };
 const opts = { systemId: "keelbreak", poiId: "arena", maxWaitMs: 20 };
@@ -21,7 +26,11 @@ const fleetOf = (memberIds: string[]) => () => ({
 	},
 });
 
-function leaderAt(location: Record<string, unknown>, memberIds: string[]): FakeLibGoalAccount {
+function leaderAt(
+	location: Record<string, unknown>,
+	memberIds: string[],
+	handlers: FakeCommandHandlers = {},
+): FakeLibGoalAccount {
 	return new FakeLibGoalAccount(
 		{
 			location,
@@ -32,6 +41,7 @@ function leaderAt(location: Record<string, unknown>, memberIds: string[]): FakeL
 			status: fleetOf(memberIds),
 			travel: () => fakeMutationResult("travel"),
 			jump: () => fakeMutationResult("jump"),
+			...handlers,
 		},
 	);
 }
@@ -210,5 +220,36 @@ describe("fleetMove refuel/repair defaults", () => {
 
 		expect(result.success).toBe(true);
 		expect(result.accounts["alpha"]?.message).not.toContain("fuel");
+	});
+});
+
+describe("fleetMove readiness", () => {
+	test("leaves a member alone that became busy while it was waited for", async () => {
+		const leader = leaderAt(DEST, ["alpha"]);
+		const alpha = memberAt(DEST);
+		let asked = 0;
+		const result = await fleetMove(
+			makeLibGoalContext(leader),
+			{ ...access({ alpha }), busyReason: () => (++asked > 1 ? "in_combat" : undefined) },
+			opts,
+		);
+		expect(result.accounts["alpha"]?.message).toBe("in_combat");
+		expect(alpha.calls).toEqual([]);
+	});
+
+	test("still readies the members when the leader arrived but couldn't refuel", async () => {
+		const leader = leaderAt({ ...DEST, docked_at: "base" }, ["alpha"], {
+			refuel: () => {
+				throw new SpacemoltError("insufficient_credits", "Too poor");
+			},
+		});
+		leader.setState({ ship: { fuel: 1, max_fuel: 100, hull: 50, max_hull: 50 } });
+		const alpha = memberAt({ ...DEST, docked_at: "base" });
+		const result = await fleetMove(makeLibGoalContext(leader), access({ alpha }), {
+			...opts,
+			baseId: "base",
+		});
+		expect(result.accounts["leader-id"]?.success).toBe(false);
+		expect(result.accounts["alpha"]?.success).toBe(true);
 	});
 });
