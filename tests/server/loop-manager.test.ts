@@ -554,3 +554,59 @@ describe("persisted loop config lifetime", () => {
 		expect(await Bun.file(configPath("p2")).exists()).toBe(false);
 	});
 });
+
+describe("options that reach a running loop", () => {
+	const trading = {
+		buyStation: { systemId: "a", poiId: "a", baseId: "a" },
+		sellStation: { systemId: "b", stationPoiId: "b", baseId: "b" },
+		items: [{ itemId: "x", maxBuyPrice: 1, minSellPrice: 2 }],
+		maxIterations: 0,
+	};
+	const live = (manager: LoopManager): Record<string, unknown> =>
+		(
+			manager as unknown as { loops: Map<string, { liveOptions: Record<string, unknown> }> }
+		).loops.get("p1")?.liveOptions ?? {};
+
+	test("minFuelReserve, engagement and fuelThreshold are passed on", () => {
+		const manager = new LoopManager();
+		const account = makeAccount("p1");
+		manager.startTradingLoop("p1", { ...trading, minFuelReserve: 25 }, () => account);
+		expect(live(manager)["minFuelReserve"]).toBe(25);
+
+		const guard = new LoopManager();
+		guard.startGuardLoop(
+			"p1",
+			{
+				homeSystemId: "a",
+				homeStationPoiId: "a",
+				homeBaseId: "a",
+				guardSystemId: "b",
+				guardPoiId: "b",
+				engagement: "external",
+				fuelThreshold: 40,
+				maxIterations: 0,
+			},
+			() => account,
+		);
+		expect(live(guard)["engagement"]).toBe("external");
+		expect(live(guard)["fuelThreshold"]).toBe(40);
+	});
+
+	test("a maxIterations patch changes the limit the engine reads", () => {
+		const manager = new LoopManager();
+		const account = makeAccount("p1");
+		manager.startTradingLoop("p1", { ...trading }, () => account);
+		const limit = (live(manager)["loopOptions"] as { maxIterations: () => number }).maxIterations;
+		expect(limit()).toBe(0);
+		manager.patchLoopOptions("p1", { maxIterations: 7 });
+		expect(limit()).toBe(7);
+	});
+
+	test("a loop that is stopping can't be patched back to life", () => {
+		const manager = new LoopManager();
+		const account = makeAccount("p1");
+		manager.startTradingLoop("p1", { ...trading }, () => account);
+		manager.abortLoop("p1");
+		expect(manager.patchLoopOptions("p1", { maxIterations: 7 })).toBeUndefined();
+	});
+});

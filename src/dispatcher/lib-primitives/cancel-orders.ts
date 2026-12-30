@@ -47,7 +47,7 @@ export class LibCancelOrders implements LibGoal {
 
 		let ticksUsed = 0;
 		let cancelled = 0;
-		let failed_ = 0;
+		const refused: string[] = [];
 
 		for (let i = 0; i < orderIds.length; i += BULK_LIMIT) {
 			// Check for external cancellation between batches — a marketbook can hold
@@ -67,15 +67,26 @@ export class LibCancelOrders implements LibGoal {
 			ticksUsed++;
 
 			const details = response.delta.details as BulkCancelResult | undefined;
-			cancelled += details?.summary.succeeded ?? 0;
-			failed_ += details?.summary.failed ?? 0;
+			cancelled += details?.summary?.succeeded ?? 0;
+			for (const result of details?.results ?? []) {
+				if (result.success) continue;
+				const orderId = batch[result.index] ?? `order #${result.index}`;
+				refused.push(`${orderId} (${result.error_code ?? result.error ?? "unknown"})`);
+			}
+			// A summary without a per-order breakdown still says how many failed.
+			const unlisted = (details?.summary?.failed ?? 0) - refusedIn(details);
+			for (let n = 0; n < unlisted; n++) refused.push("an unnamed order");
 		}
 
-		const msg =
-			failed_ > 0
-				? `Cancelled ${cancelled} order(s), ${failed_} failed`
-				: `Cancelled ${cancelled} order(s)`;
-
-		return succeeded(msg, ticksUsed);
+		if (refused.length === 0) return succeeded(`Cancelled ${cancelled} order(s)`, ticksUsed);
+		const detail = `${refused.length} failed: ${refused.join(", ")}`;
+		return cancelled === 0
+			? failed(`No orders cancelled, ${detail}`, ticksUsed)
+			: succeeded(`Cancelled ${cancelled} order(s), ${detail}`, ticksUsed);
 	}
+}
+
+/** How many per-order failures a bulk result lists. */
+function refusedIn(details: BulkCancelResult | undefined): number {
+	return (details?.results ?? []).filter((r) => !r.success).length;
 }

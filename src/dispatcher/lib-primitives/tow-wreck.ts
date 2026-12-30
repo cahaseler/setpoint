@@ -19,6 +19,10 @@ export class LibTowWreck implements LibGoal {
 	}
 
 	async execute(ctx: LibGoalContext): Promise<GoalResult> {
+		const towing = ctx.state.player?.towing_wreck_id;
+		if (towing === this.wreckId) return alreadySatisfied(`Already towing ${this.wreckId}`);
+		if (towing) return failed(`Cannot tow ${this.wreckId}: already towing ${towing}`, 0);
+
 		log.info(`Towing wreck ${this.wreckId}`);
 		try {
 			await ctx.account.commands.spacemolt_salvage.tow({ id: this.wreckId });
@@ -26,7 +30,11 @@ export class LibTowWreck implements LibGoal {
 		} catch (err) {
 			if (err instanceof SpacemoltError) {
 				if (/already.*tow|tow.*already/i.test(err.message)) {
-					return alreadySatisfied(`Already towing ${this.wreckId}`);
+					// The game doesn't say which wreck: it may be another one entirely.
+					const actual = (await ctx.refreshState({ force: true })).player?.towing_wreck_id;
+					return actual === this.wreckId
+						? alreadySatisfied(`Already towing ${this.wreckId}`)
+						: failed(`Cannot tow ${this.wreckId}: already towing ${actual ?? "another wreck"}`, 0);
 				}
 				if (/tow.?rig|no_tow_rig/i.test(`${err.code} ${err.message}`)) {
 					return failed(

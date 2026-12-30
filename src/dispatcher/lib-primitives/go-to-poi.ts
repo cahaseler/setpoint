@@ -75,6 +75,8 @@ export class LibGoToPoi implements LibGoal {
 			return failed("Cannot travel: current location unknown or still mid-transit", 0);
 		}
 
+		if (ctx.signal?.aborted) return failed(`Travel to ${this.targetPoiId} aborted`, 0);
+
 		log.info(`Traveling to POI ${this.targetPoiId}`);
 		try {
 			await this.travel(ctx);
@@ -105,6 +107,7 @@ export class LibGoToPoi implements LibGoal {
 						return alreadySatisfied(`Already at POI ${this.targetPoiId}`);
 					}
 				}
+				if (ctx.signal?.aborted) return failed(`Travel to ${this.targetPoiId} aborted`, 0);
 				// Wrap the retry to return failed() on second failure rather than throwing.
 				// GoToPoi must never throw — callers like checkHarvesterForPoi have no
 				// try/catch and an unhandled throw rejects the loop promise immediately,

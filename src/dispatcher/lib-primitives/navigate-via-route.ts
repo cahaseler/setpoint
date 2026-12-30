@@ -5,6 +5,7 @@ import { sendThroughCustoms } from "../customs-hold.js";
 import type { GoalResult } from "../goals.js";
 import { alreadySatisfied, failed, succeeded } from "../goals.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
+import { hopsFrom, hopsFuel } from "../route-cost.js";
 import type { LocationWaitOptions } from "../wait-for-location.js";
 import { waitForLocation } from "../wait-for-location.js";
 
@@ -94,15 +95,12 @@ export class LibNavigateViaRoute implements LibGoal {
 		// rather than jumping back to the start. Off the route entirely, it starts
 		// from the first hop, and a non-adjacent first hop fails at that jump with
 		// the ship's position reported.
-		const at = this.route.map(hopSystemId).lastIndexOf(currentSystemId);
-		const hops = this.route.slice(at + 1);
+		const hops = hopsFrom(this.route, currentSystemId);
 
 		// Pre-flight fuel check: find_route supplies the ship's per-jump fuel
 		// cost and current fuel — the path it returns is never used.
-		const routeInfo = await ctx.account.commands.spacemolt.find_route({ id: target });
-		const fuelPerJump = routeInfo.structuredContent?.fuel_per_jump ?? 0;
-		const fuelAvailable = routeInfo.structuredContent?.fuel_available ?? 0;
-		const fuelNeeded = hops.length * fuelPerJump + this.fuelReserve;
+		const { fuelPerJump, fuelAvailable } = await this.fuelQuote(ctx, target, hops);
+		const fuelNeeded = hopsFuel(hops, fuelPerJump) + this.fuelReserve;
 		if (fuelNeeded > fuelAvailable) {
 			const reserveNote = this.fuelReserve > 0 ? ` (incl. ${this.fuelReserve} reserve)` : "";
 			return failed(
@@ -145,7 +143,19 @@ export class LibNavigateViaRoute implements LibGoal {
 					// Force a live read — jumps carry no reliable position in the cache
 					// (delta rarely includes location for transit actions), so the
 					// cached snapshot can't tell us whether this hop landed.
-					const fresh = await ctx.refreshState({ force: true });
+					let fresh = await ctx.refreshState({ force: true });
+					if (!fresh.location?.system_id || fresh.location.in_transit) {
+						// Still flying, so the jump did take: sending it again would only
+						// be refused. Wait to see where the ship comes out.
+						fresh = await waitForLocation(
+							ctx,
+							(s) => s.location?.system_id !== undefined && !s.location.in_transit,
+							this.waitOpts,
+						);
+					}
+					if (ctx.signal?.aborted) {
+						return failed(`Route navigation aborted after ${ticksUsed} tick(s)`, ticksUsed);
+					}
 					if (fresh.location?.system_id === hopSystem) {
 						ticksUsed++;
 						continue;
@@ -176,6 +186,35 @@ export class LibNavigateViaRoute implements LibGoal {
 		}
 
 		return succeeded(`Navigated explicit route to ${target} in ${ticksUsed} tick(s)`, ticksUsed);
+	}
+
+	/**
+	 * What a jump costs this ship and how much fuel it has. `find_route` answers
+	 * with zeroes when it finds no path, which is normal for a destination only
+	 * the caller's wormhole reaches, so the hops along the way are asked about
+	 * in turn. If none resolves, every jump is counted at the game's minimum of 1.
+	 */
+	private async fuelQuote(
+		ctx: LibGoalContext,
+		target: string,
+		hops: RouteHop[],
+	): Promise<{ fuelPerJump: number; fuelAvailable: number }> {
+		// Wormholes cost 1 whatever the ship, so such a route needs no quote.
+		const fuelAboard = ctx.state.ship?.fuel;
+		if (fuelAboard !== undefined && hops.every((hop) => typeof hop !== "string")) {
+			return { fuelPerJump: 0, fuelAvailable: fuelAboard };
+		}
+		for (const systemId of new Set([target, ...hops.map(hopSystemId)])) {
+			const route = (await ctx.account.commands.spacemolt.find_route({ id: systemId }))
+				.structuredContent;
+			if (route?.found === false) continue;
+			return {
+				fuelPerJump: route?.fuel_per_jump ?? 0,
+				fuelAvailable: route?.fuel_available ?? fuelAboard ?? 0,
+			};
+		}
+		log.warn(`No path found to any system on the route to ${target}; its fuel cost is a guess`);
+		return { fuelPerJump: 1, fuelAvailable: fuelAboard ?? 0 };
 	}
 
 	/**

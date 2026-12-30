@@ -3,12 +3,15 @@ import type { GoalResult } from "../goals.js";
 import { alreadySatisfied, failed, succeeded } from "../goals.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
 import { LibEnsureFueled } from "../lib-primitives/ensure-fueled.js";
+import { legFuelCost } from "../route-cost.js";
 
 const log = createLogger("loop:mining");
 
 export interface FuelRouteGuardOptions {
 	/** Name used in logs and step results. */
 	name: string;
+	/** System the destination is in: a caller-supplied route to it sets the cost. */
+	destinationSystemId: string;
 	/** POI ID of the destination this guard protects the trip to (e.g. the sell station). */
 	destinationPoiId: string;
 	/** Extra fuel units to keep in reserve beyond the estimated route cost. */
@@ -38,11 +41,11 @@ export class LibFuelRouteGuard implements LibGoal {
 	async execute(ctx: LibGoalContext): Promise<GoalResult> {
 		const state = await ctx.refreshState();
 		const currentFuel = state.ship?.fuel ?? 0;
-		const routeResult = await ctx.account.commands.spacemolt.find_route({
-			id: this.options.destinationPoiId,
+		const leg = await legFuelCost(ctx, {
+			systemId: this.options.destinationSystemId,
+			poiId: this.options.destinationPoiId,
 		});
-		const route = routeResult.structuredContent;
-		const fuelNeeded = (route?.estimated_fuel ?? 0) + this.options.minFuelReserve;
+		const fuelNeeded = leg.fuel + this.options.minFuelReserve;
 
 		if (currentFuel >= fuelNeeded) {
 			return alreadySatisfied(

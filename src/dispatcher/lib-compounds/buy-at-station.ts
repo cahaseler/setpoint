@@ -17,6 +17,8 @@ export interface BuyAtStationOptions {
 	baseId: string;
 	/** Items to buy with price limits. */
 	items: BuyItemsOptions["items"];
+	/** Count units already aboard toward each item's `maxQuantity`. Defaults to false. */
+	countAboard?: boolean;
 	/** Whether to refuel after docking. Defaults to true. */
 	refuel?: boolean;
 	/** Fuel units the navigation step must keep in reserve. Defaults to 0. */
@@ -53,7 +55,12 @@ export class LibBuyAtStation implements LibGoal {
 					? { fuelReserve: this.options.fuelReserve }
 					: {}),
 			}),
-			new LibBuyItems({ items: this.options.items }),
+			new LibBuyItems({
+				items: this.options.items,
+				...(this.options.countAboard !== undefined
+					? { countAboard: this.options.countAboard }
+					: {}),
+			}),
 		];
 
 		return runLibSequence(steps, ctx);

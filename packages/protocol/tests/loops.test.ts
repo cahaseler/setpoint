@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { type LoopOptionsMap, type LoopType, loopPatchSchemas, loopSchemas } from "../src/loops.js";
 
 test("mining loop requires the belt+sell coords", () => {
@@ -314,3 +314,22 @@ const _t: LoopOptionsMap["mining"] = {
 const _lt: LoopType = "guard";
 void _t;
 void _lt;
+
+describe("options every layer must agree on", () => {
+	const stations = {
+		buyStation: { systemId: "a", poiId: "a", baseId: "a" },
+		sellStation: { systemId: "b", stationPoiId: "b", baseId: "b" },
+		items: [{ itemId: "x", maxBuyPrice: 1, minSellPrice: 2 }],
+	};
+
+	test("minFuelReserve survives parsing", () => {
+		expect(loopSchemas.trading.parse({ ...stations, minFuelReserve: 25 }).minFuelReserve).toBe(25);
+	});
+
+	test("a route must end at the system it is for", () => {
+		const parse = (routes: unknown) => loopSchemas.trading.safeParse({ ...stations, routes });
+		expect(parse({ b: ["a", "b"] }).success).toBe(true);
+		expect(parse({ b: ["a", { systemId: "b", viaWormhole: "w" }] }).success).toBe(true);
+		expect(parse({ b: ["a", "c"] }).success).toBe(false);
+	});
+});

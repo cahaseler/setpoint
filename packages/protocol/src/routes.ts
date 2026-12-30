@@ -33,7 +33,17 @@ export const routeSchema = z.array(routeHopSchema).min(1);
  * Read at the start of every leg, so patching `routes` on a running loop takes
  * effect on its next leg. A destination with no entry uses `find_route`.
  */
-export const routesSchema = z.record(z.string(), routeSchema);
+export const routesSchema = z.record(z.string(), routeSchema).superRefine((routes, ctx) => {
+	for (const [destination, route] of Object.entries(routes)) {
+		const last = route[route.length - 1];
+		if (last === undefined || hopSystemId(last) === destination) continue;
+		ctx.addIssue({
+			code: z.ZodIssueCode.custom,
+			path: [destination],
+			message: `the route for ${destination} must end there, but ends at ${hopSystemId(last)}`,
+		});
+	}
+});
 
 export type Routes = z.infer<typeof routesSchema>;
 

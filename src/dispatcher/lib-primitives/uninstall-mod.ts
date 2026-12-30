@@ -36,6 +36,15 @@ export class LibUninstallMod implements LibGoal {
 				(m: Record<string, unknown>) => m["module_id"] === this.options.moduleId,
 			);
 			if (!installed) {
+				const sameType = modules
+					.filter((m: Record<string, unknown>) => m["type_id"] === this.options.moduleId)
+					.map((m: Record<string, unknown>) => String(m["module_id"]));
+				if (sameType.length > 0) {
+					return failed(
+						`"${this.options.moduleId}" is a module type. Give the module_id of the one to remove: ${sameType.join(", ")}`,
+						0,
+					);
+				}
 				return alreadySatisfied(`Module ${this.options.moduleId} is not installed`);
 			}
 		}

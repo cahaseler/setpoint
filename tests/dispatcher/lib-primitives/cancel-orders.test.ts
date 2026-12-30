@@ -47,10 +47,33 @@ describe("LibCancelOrders", () => {
 		);
 		expect(result.success).toBe(true);
 		expect(result.ticksUsed).toBe(1);
-		expect(result.message).toBe("Cancelled 1 order(s), 1 failed");
+		expect(result.message).toBe("Cancelled 1 order(s), 1 failed: order-2 (not_found)");
 		expect(account.calls[0]).toEqual({
 			action: "cancel_order",
 			params: { order_ids: ["order-1", "order-2"] },
 		});
+	});
+
+	test("fails when no order was cancelled", async () => {
+		const account = new FakeLibGoalAccount(
+			{ location: { docked_at: "station-1" } },
+			{
+				cancel_order: () => ({
+					command: "cancel_order",
+					tick: 0,
+					delta: {
+						details: {
+							results: [{ index: 0, success: false, error_code: "order_not_found" }],
+							summary: { succeeded: 0, failed: 1, total: 1 },
+						},
+					},
+				}),
+			},
+		);
+		const result = await new LibCancelOrders({ orderIds: ["order-1"] }).execute(
+			makeLibGoalContext(account),
+		);
+		expect(result.success).toBe(false);
+		expect(result.message).toContain("order-1 (order_not_found)");
 	});
 });

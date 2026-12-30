@@ -27,7 +27,7 @@ export interface MiningLoopOptions {
 	fullThreshold?: number;
 	/** Max mine attempts per run. */
 	maxAttempts?: number;
-	/** Whether to repair hull at the sell station each iteration. Defaults to false. */
+	/** Whether to repair hull at the sell station each iteration. Defaults to true. */
 	repair?: boolean;
 	/** Where to deposit unsold cargo items. Defaults to "personal". */
 	depositTarget?: "personal" | "faction";
@@ -118,6 +118,7 @@ export async function runMiningLoop(
 		const phase = depletedPhase === "selling" ? "selling" : "mining";
 		const iteration = new LibMiningIteration({
 			iterationName: "mining-iteration",
+			miningSystemId: options.miningSystemId,
 			miningPoiId: options.beltPoiId,
 			runGoal: new LibMiningRun({
 				systemId: options.miningSystemId,

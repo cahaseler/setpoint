@@ -61,10 +61,12 @@ export class LibFuelRescue implements LibGoal {
 		const navResult = await new LibNavigateToSystem(this.options.systemId).execute(ctx);
 		ticksUsed += navResult.ticksUsed;
 		if (!navResult.success) return failed(navResult.message, ticksUsed);
+		if (ctx.signal?.aborted) return failed("Fuel rescue aborted", ticksUsed);
 
 		const poiResult = await new LibGoToPoi(this.options.poiId).execute(ctx);
 		ticksUsed += poiResult.ticksUsed;
 		if (!poiResult.success) return failed(poiResult.message, ticksUsed);
+		if (ctx.signal?.aborted) return failed("Fuel rescue aborted", ticksUsed);
 
 		log.info(`Refueling ${this.options.targetUsername} at POI ${this.options.poiId}`);
 		try {
@@ -80,6 +82,7 @@ export class LibFuelRescue implements LibGoal {
 
 			log.warn(`Refuel rejected (${msg}), retrying once after ${this.retryDelayMs}ms`);
 			await new Promise<void>((resolve) => setTimeout(resolve, this.retryDelayMs));
+			if (ctx.signal?.aborted) return failed("Fuel rescue aborted", ticksUsed);
 			try {
 				await ctx.account.commands.spacemolt.refuel({ target: this.options.targetUsername });
 			} catch (retryErr) {

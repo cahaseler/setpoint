@@ -15,6 +15,7 @@ describe("runGuardLoop", () => {
 			},
 		);
 
+		const startedAt = Date.now();
 		const result = await runGuardLoop(
 			{
 				homeSystemId: "sol",
@@ -22,11 +23,14 @@ describe("runGuardLoop", () => {
 				homeBaseId: "sol_base",
 				guardSystemId: "sol",
 				guardPoiId: "guard_poi",
+				clearSweepDelayMs: 20,
 				loopOptions: { maxIterations: 2, retryDelayMs: 1 },
 			},
 			makeLibGoalContext(account),
 		);
 
+		// Each look at a clear area waits, so the loop doesn't query nonstop.
+		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(35);
 		expect(result.success).toBe(true);
 		expect(result.iterationCount).toBe(2);
 		expect(account.calls.some((c) => c.action === "get_nearby")).toBe(true);

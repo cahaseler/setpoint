@@ -34,6 +34,7 @@ interface BulkOrderResult {
 	results?: Array<{
 		success: boolean;
 		order_id?: string;
+		quantity_filled?: number;
 		error?: string;
 		error_code?: string;
 		index: number;
@@ -47,15 +48,15 @@ const BULK_LIMIT = 50;
 /**
  * Sync the player's open market orders to a target configuration.
  *
- * Matching logic (per target order):
- * 1. Find existing orders with the same item+side.
- * 2. If price is within tolerance → keep (0 ticks).
- * 3. If price drifted beyond tolerance → modify_order (1 tick each,
- *    listing fee on price increases: difference × rate, minimum 1cr).
- * 4. If total remaining across all kept/modified orders < target qty,
- *    create a top-up order for the difference.
- * 5. No matching order at all → create new order.
- * 6. cancelUnmatched: true → cancel orders not matched to any target.
+ * Matching logic:
+ * 1. Every target first claims existing orders for its item+side whose price is
+ *    within tolerance → keep (0 ticks). All targets do this before any order
+ *    is repriced, so one rung of a price ladder can't take another's order.
+ * 2. A target still short takes unclaimed orders at other prices →
+ *    modify_order (1 tick each), but only orders no larger than what it still
+ *    needs: repricing a bigger one would move stock nobody asked to move.
+ * 3. If the total is still < target qty, create an order for the difference.
+ * 4. cancelUnmatched: true → cancel orders not matched to any target.
  *
  * Already satisfied if all targets match and no modifications needed.
  * Prerequisites: must be docked at a station.
@@ -88,55 +89,52 @@ export class LibEnsureMarketbook implements LibGoal {
 		const toModify: Array<{ order_id: string; item_id: string; newPrice: number }> = [];
 		const toCreate: TargetOrder[] = [];
 
-		// Diff: for each target, find matching existing orders.
-		// Consume good-price candidates first, then bad-price, stopping once the
-		// target quantity is covered. Excess candidates remain unmatched and are
-		// cancellable via cancelUnmatched.
-		for (const target of this.options.targetOrders) {
-			const candidates = existingOrders.filter(
+		const openFor = (target: TargetOrder): ViewOrdersResponse["orders"] =>
+			existingOrders.filter(
 				(o) =>
 					o.item_id === target.itemId && o.side === target.side && !matchedOrderIds.has(o.order_id),
 			);
+		const needs = this.options.targetOrders.map((target) => ({
+			target,
+			remaining: target.quantity,
+		}));
 
-			if (candidates.length === 0) {
-				// No existing order for this item+side — create new
-				toCreate.push(target);
-				continue;
-			}
-
-			// Partition candidates into price-matched and price-drifted
-			const goodPrice = candidates.filter((c) =>
-				this.priceMatches(c.price_each, target.price, priceTolerance),
-			);
-			const badPrice = candidates.filter(
-				(c) => !this.priceMatches(c.price_each, target.price, priceTolerance),
-			);
-
-			let coveredQty = 0;
-			for (const order of [...goodPrice, ...badPrice]) {
-				if (coveredQty >= target.quantity) break;
-				const remaining = order.remaining ?? order.quantity;
+		// First every target keeps orders already at its price, stopping once its
+		// quantity is covered. Excess orders stay unmatched, for cancelUnmatched.
+		for (const need of needs) {
+			const { target } = need;
+			for (const order of openFor(target)) {
+				if (need.remaining <= 0) break;
+				if (!this.priceMatches(order.price_each, target.price, priceTolerance)) continue;
 				matchedOrderIds.add(order.order_id);
-				coveredQty += remaining;
-				if (this.priceMatches(order.price_each, target.price, priceTolerance)) {
-					log.info(`Order ${order.order_id} (${target.itemId}/${target.side}) matches, keeping`);
-				} else {
-					toModify.push({
-						order_id: order.order_id,
-						item_id: order.item_id,
-						newPrice: target.price,
-					});
-					log.info(
-						`Order ${order.order_id} (${target.itemId}/${target.side}) price ${order.price_each} → ${target.price}, queuing modify`,
-					);
-				}
+				need.remaining -= order.remaining ?? order.quantity;
+				log.info(`Order ${order.order_id} (${target.itemId}/${target.side}) matches, keeping`);
 			}
+		}
 
-			if (coveredQty < target.quantity) {
-				const topUp = target.quantity - coveredQty;
-				toCreate.push({ ...target, quantity: topUp });
+		// Then a target still short reprices leftover orders that fit its need,
+		// and tops up whatever is missing after that.
+		for (const need of needs) {
+			const { target } = need;
+			for (const order of openFor(target)) {
+				if (need.remaining <= 0) break;
+				const size = order.remaining ?? order.quantity;
+				if (size > need.remaining) continue;
+				matchedOrderIds.add(order.order_id);
+				need.remaining -= size;
+				toModify.push({
+					order_id: order.order_id,
+					item_id: order.item_id,
+					newPrice: target.price,
+				});
 				log.info(
-					`${target.itemId}/${target.side}: ${coveredQty}/${target.quantity} covered, topping up ${topUp}`,
+					`Order ${order.order_id} (${target.itemId}/${target.side}) price ${order.price_each} → ${target.price}, queuing modify`,
+				);
+			}
+			if (need.remaining > 0) {
+				toCreate.push({ ...target, quantity: need.remaining });
+				log.info(
+					`${target.itemId}/${target.side}: ${target.quantity - need.remaining}/${target.quantity} covered, creating ${need.remaining}`,
 				);
 			}
 		}
@@ -281,9 +279,8 @@ export class LibEnsureMarketbook implements LibGoal {
 	/**
 	 * Count real successes and failures in a bulk order response.
 	 *
-	 * For create operations, a result reporting `success: true` but no `order_id`
-	 * is a real failure: the game server escrows then returns the items when the
-	 * player can't afford the listing fee, so the order never actually exists.
+	 * For create operations, a result reporting `success: true` with no `order_id`
+	 * and nothing filled is a real failure: no order exists and nothing traded.
 	 */
 	private countBulkResults(
 		details: unknown,
@@ -303,7 +300,7 @@ export class LibEnsureMarketbook implements LibGoal {
 					`Bulk ${operation} order #${result.index} failed: ${result.error_code ?? "unknown"} — ${result.error ?? "no details"}`,
 				);
 				failedCount++;
-			} else if (isCreate && !result.order_id) {
+			} else if (isCreate && !result.order_id && (result.quantity_filled ?? 0) <= 0) {
 				log.warn(
 					`Bulk ${operation} order #${result.index} reported success but no order_id — order was not actually created (${result.message ?? "no details"})`,
 				);

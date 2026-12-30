@@ -3,17 +3,28 @@ import { errorMessage } from "../../util/errors.js";
 import { createLogger } from "../../util/logger.js";
 import type { GoalResult, LoopOptions, LoopResult } from "../goals.js";
 import { failed, succeeded } from "../goals.js";
-import { LibLootUntilFull } from "../lib-compounds/loot-until-full.js";
+import { CARGO_FULL_MESSAGE, LibLootUntilFull } from "../lib-compounds/loot-until-full.js";
 import { LibPrepareAtStation } from "../lib-compounds/prepare-at-station.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
-import { type LibGoalFactory, runLibLoop } from "../lib-loops.js";
+import {
+	type LibGoalFactory,
+	abortableDelay,
+	cancelledBeforeStart,
+	fetchBeforeLoop,
+	runLibLoop,
+} from "../lib-loops.js";
 import { LibEnsureEmptyCargo } from "../lib-primitives/ensure-empty-cargo.js";
 import { LibEnsureUndocked } from "../lib-primitives/ensure-undocked.js";
 import { LibGoToPoi } from "../lib-primitives/go-to-poi.js";
 import { LibNavigateToSystem } from "../lib-primitives/navigate-to-system.js";
 import { type MapSystem, bfsDistances, buildAdjacency } from "../route-graph.js";
+import type { LocationWaitOptions } from "../wait-for-location.js";
+import { waitForLocation } from "../wait-for-location.js";
 
 const log = createLogger("loop:roaming-salvage");
+
+/** How long a sweep that found nothing to visit waits before the next one. */
+const EMPTY_SWEEP_DELAY_MS = 30_000;
 
 /** Options for the roaming salvage loop. */
 export interface RoamingSalvageLoopOptions {
@@ -41,6 +52,8 @@ export interface RoamingSalvageLoopOptions {
 	maxLootAttempts?: number;
 	/** Loop control options (signal, maxIterations, shouldContinue). */
 	loopOptions?: LoopOptions;
+	/** How long a sweep with nowhere to go waits before looking again. Overridable for tests. */
+	emptySweepDelayMs?: number;
 }
 
 interface RoamingSalvageIterationOptions {
@@ -56,6 +69,8 @@ interface RoamingSalvageIterationOptions {
 	cashSource: "faction" | undefined;
 	minCredits: number | undefined;
 	maxLootAttempts: number | undefined;
+	emptySweepDelayMs: number;
+	arrivalWait: LocationWaitOptions | undefined;
 	cachedSystems: MapSystem[];
 	/** Mutable sweep state shared across iterations. */
 	sweepState: RoamingSalvageSweepState;
@@ -72,6 +87,10 @@ interface RoamingSalvageSweepState {
 	 * When empty and currentSystemId is set, the system is done.
 	 */
 	remainingPoisInCurrentSystem: string[];
+	/** The hold took no more at the last site, whatever its fill fraction says. */
+	holdFull: boolean;
+	/** Systems the ship has actually reached this sweep. */
+	reachedThisSweep: number;
 }
 
 interface BfsTarget {
@@ -134,7 +153,19 @@ class RoamingSalvageIteration implements LibGoal {
 	constructor(private readonly options: RoamingSalvageIterationOptions) {}
 
 	async execute(ctx: LibGoalContext): Promise<GoalResult> {
-		const state = await ctx.refreshState();
+		let state = await ctx.refreshState();
+		if (!state.location?.system_id || state.location.in_transit) {
+			// Between systems there is no position to search from, and "nothing in
+			// reach" would read as a finished sweep. Wait for the ship to arrive.
+			state = await waitForLocation(
+				ctx,
+				(s) => Boolean(s.location?.system_id) && !s.location?.in_transit,
+				this.options.arrivalWait,
+			);
+			if (!state.location?.system_id || state.location.in_transit) {
+				return failed("Ship is still in transit", 0);
+			}
+		}
 		const ship = state.ship;
 
 		// Check if cargo is full — return home to deposit before continuing.
@@ -142,7 +173,9 @@ class RoamingSalvageIteration implements LibGoal {
 		const cargoFull =
 			ship !== undefined &&
 			capacity > 0 &&
-			(ship.cargo_used ?? 0) / capacity >= this.options.fullThreshold;
+			(ship.cargo_used ?? 0) > 0 &&
+			(this.options.sweepState.holdFull ||
+				(ship.cargo_used ?? 0) / capacity >= this.options.fullThreshold);
 
 		if (cargoFull) {
 			log.info(
@@ -245,6 +278,17 @@ class RoamingSalvageIteration implements LibGoal {
 			};
 		}
 
+		if (
+			lootResult.message.startsWith(CARGO_FULL_MESSAGE) &&
+			(ctx.state.ship?.cargo_used ?? 0) > 0
+		) {
+			// The next piece won't fit, though the hold isn't quite at its limit.
+			// Unload, then come back to this POI for what is left. A hold that
+			// refuses it even when empty never will take it, so that one is left.
+			this.options.sweepState.holdFull = true;
+			this.options.sweepState.remainingPoisInCurrentSystem.unshift(poiId);
+		}
+
 		return succeeded(
 			`Visited POI ${poiId} in ${currentSystemId}: ${lootResult.message}`,
 			ticksUsed,
@@ -281,12 +325,20 @@ class RoamingSalvageIteration implements LibGoal {
 			log.info(
 				`All qualifying systems visited. Resetting sweep (${sw.visitedSystemsThisSweep.size} system(s) covered).`,
 			);
+			const reached = sw.reachedThisSweep;
 			sw.visitedSystemsThisSweep = new Set<string>();
 			sw.remainingPoisInCurrentSystem = [];
-			return succeeded(
-				`Sweep complete — visited ${sw.visitedSystemsThisSweep.size === 0 ? "all qualifying" : "all"} systems, restarting`,
-				0,
-			);
+			sw.reachedThisSweep = 0;
+			if (reached === 0) {
+				// A successful iteration is followed by the next at once, so a sweep
+				// with nowhere to go has to do its own waiting.
+				log.warn(
+					`No system within reach to salvage, looking again in ${this.options.emptySweepDelayMs / 1000}s`,
+				);
+				await abortableDelay(this.options.emptySweepDelayMs, ctx.signal);
+				return succeeded("No system within reach to salvage", 0);
+			}
+			return succeeded("Sweep complete — visited all qualifying systems, restarting", 0);
 		}
 
 		// Check fuel: enough to reach target + return home?
@@ -298,6 +350,18 @@ class RoamingSalvageIteration implements LibGoal {
 			this.options.minFuelReserve;
 
 		if (currentFuel < fuelNeeded) {
+			const maxFuel = state.ship?.max_fuel;
+			const atHome =
+				currentSystemId === this.options.homeSystemId &&
+				state.location?.poi_id === this.options.homeStationPoiId;
+			if (atHome && maxFuel !== undefined && currentFuel >= maxFuel) {
+				// Going home can't help: it starts from there with a full tank.
+				log.warn(
+					`${target.systemId} is out of range on a full tank (need ${fuelNeeded}, hold ${maxFuel}), skipping it this sweep`,
+				);
+				sw.visitedSystemsThisSweep.add(target.systemId);
+				return succeeded(`Skipped ${target.systemId}: out of range`, 0);
+			}
 			log.info(
 				`Insufficient fuel for round trip to ${target.systemId} (have ${currentFuel}, need ${fuelNeeded}), returning home`,
 			);
@@ -333,6 +397,7 @@ class RoamingSalvageIteration implements LibGoal {
 			`Arrived at ${target.systemId}: ${salvagePois.length} salvageable POI(s) of ${allPois.length} total`,
 		);
 
+		sw.reachedThisSweep++;
 		sw.currentSystemId = target.systemId;
 		sw.remainingPoisInCurrentSystem = salvagePois.map((poi) => poi.id);
 
@@ -379,6 +444,7 @@ class RoamingSalvageIteration implements LibGoal {
 				ticksUsed,
 			};
 		}
+		this.options.sweepState.holdFull = false;
 
 		const undockResult = await new LibEnsureUndocked().execute(ctx);
 		ticksUsed += undockResult.ticksUsed;
@@ -414,19 +480,18 @@ export async function runRoamingSalvageLoop(
 	options: RoamingSalvageLoopOptions,
 	ctx: LibGoalContext,
 ): Promise<LoopResult> {
-	const fullThreshold = options.fullThreshold ?? 1.0;
-	const minFuelReserve = options.minFuelReserve ?? 10;
-	const repair = options.repair ?? true;
-	const allowLawless = options.allowLawless ?? false;
-	const depositTarget = options.depositTarget ?? "personal";
-
 	// Upfront: fetch the static map once — it's the same for all players, no need to re-fetch.
 	log.info("Fetching static map...");
 	let cachedSystems: MapSystem[] = [];
 	let homeEmpire = "";
 
 	try {
-		const mapResult = await ctx.account.commands.spacemolt.get_map();
+		const mapResult = await fetchBeforeLoop(
+			"the map",
+			() => ctx.account.commands.spacemolt.get_map(),
+			options.loopOptions,
+		);
+		if (mapResult === undefined) return cancelledBeforeStart();
 		const mapContent = mapResult.structuredContent;
 		if (!mapContent || !("systems" in mapContent)) {
 			return {
@@ -464,7 +529,7 @@ export async function runRoamingSalvageLoop(
 	}
 
 	log.info(
-		`Starting roaming salvage loop: home=${options.homeSystemId} (${homeEmpire || "lawless"}), allowLawless=${allowLawless}`,
+		`Starting roaming salvage loop: home=${options.homeSystemId} (${homeEmpire || "lawless"}), allowLawless=${options.allowLawless ?? false}`,
 	);
 
 	// Mutable sweep state shared across all iterations via a single object reference.
@@ -472,27 +537,30 @@ export async function runRoamingSalvageLoop(
 		visitedSystemsThisSweep: new Set<string>(),
 		currentSystemId: null,
 		remainingPoisInCurrentSystem: [],
+		holdFull: false,
+		reachedThisSweep: 0,
 	};
 
-	const iterationOptions: RoamingSalvageIterationOptions = {
-		homeSystemId: options.homeSystemId,
-		homeStationPoiId: options.homeStationPoiId,
-		homeBaseId: options.homeBaseId,
-		homeEmpire,
-		allowLawless,
-		fullThreshold,
-		minFuelReserve,
-		repair,
-		depositTarget,
-		cashSource: options.cashSource,
-		minCredits: options.minCredits,
-		maxLootAttempts: options.maxLootAttempts,
-		cachedSystems,
-		sweepState,
-	};
-
+	// Built per iteration so option patches (PATCH /loop) apply from the next one.
 	const factory: LibGoalFactory = (_state: Readonly<GameState>): LibGoal =>
-		new RoamingSalvageIteration(iterationOptions);
+		new RoamingSalvageIteration({
+			homeSystemId: options.homeSystemId,
+			homeStationPoiId: options.homeStationPoiId,
+			homeBaseId: options.homeBaseId,
+			homeEmpire,
+			allowLawless: options.allowLawless ?? false,
+			fullThreshold: options.fullThreshold ?? 1.0,
+			minFuelReserve: options.minFuelReserve ?? 10,
+			repair: options.repair ?? true,
+			depositTarget: options.depositTarget ?? "personal",
+			cashSource: options.cashSource,
+			minCredits: options.minCredits,
+			maxLootAttempts: options.maxLootAttempts,
+			emptySweepDelayMs: options.emptySweepDelayMs ?? EMPTY_SWEEP_DELAY_MS,
+			arrivalWait: options.loopOptions?.arrivalWait,
+			cachedSystems,
+			sweepState,
+		});
 
 	return runLibLoop(factory, ctx, options.loopOptions);
 }

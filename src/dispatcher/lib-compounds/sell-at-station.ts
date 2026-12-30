@@ -17,7 +17,7 @@ export interface SellAtStationOptions {
 	baseId: string;
 	/** Whether to refuel after docking. Defaults to true. */
 	refuel?: boolean;
-	/** Whether to repair hull after docking. Defaults to false. */
+	/** Whether to repair hull after docking. Defaults to true. */
 	repair?: boolean;
 	/** Where to deposit items with no market buyers. Defaults to "personal". */
 	depositTarget?: "personal" | "faction";

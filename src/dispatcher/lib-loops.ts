@@ -27,7 +27,7 @@ function pushIteration(iterations: IterationResult[], entry: IterationResult): v
 	}
 }
 
-function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 	return new Promise<void>((resolve) => {
 		if (signal?.aborted) {
 			resolve();
@@ -101,20 +101,31 @@ export async function runLibLoop(
 	// jump carries on server-side. Position-dependent commands fail until it
 	// lands ("You are not in a system"), so wait for it rather than spending an
 	// iteration and a retry delay on that failure.
-	if (isMidTransit(currentState)) {
+	if (isMidTransit(currentState) && !options.signal?.aborted) {
 		log.info(
 			`[${playerId}] Ship is mid-transit — waiting for it to arrive before the first iteration`,
 		);
-		currentState = await waitForLocation(ctx, (s) => !isMidTransit(s), options.arrivalWait);
+		const signal = options.signal ?? ctx.signal;
+		const waitCtx = makeLibGoalContext(() => ctx.account, signal, { routeFor: ctx.routeFor });
+		try {
+			currentState = await waitForLocation(waitCtx, (s) => !isMidTransit(s), options.arrivalWait);
+		} catch (err) {
+			// One failed read must not end the loop: the first iteration starts
+			// anyway, with the usual retries if the ship really is still flying.
+			log.warn(`[${playerId}] Could not confirm the ship's arrival: ${errorMessage(err)}`);
+		}
 	}
-	const maxIterations = options.maxIterations ?? Number.POSITIVE_INFINITY;
+	const maxIterations = (): number =>
+		(typeof options.maxIterations === "function"
+			? options.maxIterations()
+			: options.maxIterations) ?? Number.POSITIVE_INFINITY;
 	const maxConsecutiveFailures = options.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
 	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
 	let consecutiveFailures = 0;
 	let i = 0;
 
-	while (i < maxIterations) {
+	while (i < maxIterations()) {
 		if (options.signal?.aborted) {
 			log.info(`[${playerId}] Loop cancelled after ${i} iteration(s)`);
 			return {
@@ -241,7 +252,7 @@ export async function runLibLoop(
 					alreadySatisfied: false,
 					ticksUsed: totalTicks,
 					iterations,
-					iterationCount: iterations.length,
+					iterationCount: i,
 				};
 			}
 
@@ -261,15 +272,52 @@ export async function runLibLoop(
 		i++;
 	}
 
-	log.info(
-		`[${playerId}] Loop completed ${iterations.length} iteration(s), ${totalTicks} total tick(s)`,
-	);
+	log.info(`[${playerId}] Loop completed ${i} iteration(s), ${totalTicks} total tick(s)`);
 	return {
 		success: true,
-		message: `Loop completed ${iterations.length} iteration(s) (${totalTicks} tick(s))`,
+		message: `Loop completed ${i} iteration(s) (${totalTicks} tick(s))`,
 		alreadySatisfied: false,
 		ticksUsed: totalTicks,
 		iterations,
-		iterationCount: iterations.length,
+		iterationCount: i,
+	};
+}
+
+/**
+ * Fetch something a loop needs before its first iteration, retrying errors on
+ * the loop's own budget: a loop that gives up here is over, and forgets its
+ * saved config, for what may have been one bad moment. Returns undefined if
+ * the loop is stopped meanwhile, and throws the last error once out of tries.
+ */
+export async function fetchBeforeLoop<T>(
+	what: string,
+	fetch: () => Promise<T>,
+	options: LoopOptions = {},
+): Promise<T | undefined> {
+	const attempts = options.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
+	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+	for (let attempt = 1; !options.signal?.aborted; attempt++) {
+		try {
+			return await fetch();
+		} catch (err) {
+			if (attempt >= attempts) throw err;
+			log.warn(
+				`Could not fetch ${what} (attempt ${attempt}/${attempts}), retrying in ${retryDelayMs}ms: ${errorMessage(err)}`,
+			);
+			await abortableDelay(retryDelayMs, options.signal);
+		}
+	}
+	return undefined;
+}
+
+/** The result of a loop stopped before its first iteration. */
+export function cancelledBeforeStart(): LoopResult {
+	return {
+		success: true,
+		message: "Loop cancelled after 0 iteration(s)",
+		alreadySatisfied: false,
+		ticksUsed: 0,
+		iterations: [],
+		iterationCount: 0,
 	};
 }

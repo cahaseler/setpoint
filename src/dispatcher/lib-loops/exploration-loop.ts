@@ -6,7 +6,12 @@ import type { GoalResult, LoopOptions, LoopResult } from "../goals.js";
 import { alreadySatisfied, failed, succeeded } from "../goals.js";
 import { LibPrepareAtStation } from "../lib-compounds/prepare-at-station.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
-import { type LibGoalFactory, runLibLoop } from "../lib-loops.js";
+import {
+	type LibGoalFactory,
+	cancelledBeforeStart,
+	fetchBeforeLoop,
+	runLibLoop,
+} from "../lib-loops.js";
 import { LibNavigateToSystem } from "../lib-primitives/navigate-to-system.js";
 import { type MapSystem, bfsDistances, buildAdjacency } from "../route-graph.js";
 
@@ -108,6 +113,33 @@ function bfsNearest(
 	return best;
 }
 
+/** The most intel entries the game returns per page. */
+const INTEL_PAGE_SIZE = 100;
+
+/**
+ * Every system in the faction's intel, or only those reported since `minTick`.
+ * Read page by page: one page misses the oldest entries of a well-explored map,
+ * and the loop would fly back to those systems forever.
+ */
+async function recordedSystems(
+	ctx: LibGoalContext,
+	minTick: number | undefined,
+): Promise<Set<string>> {
+	const recorded = new Set<string>();
+	for (let offset = 0; ; ) {
+		const page = (
+			await ctx.account.commands.spacemolt_intel.query_intel({ limit: INTEL_PAGE_SIZE, offset })
+		).structuredContent;
+		const entries = page?.entries ?? [];
+		for (const entry of entries) {
+			if (minTick === undefined || entry.submitted_at_tick >= minTick)
+				recorded.add(entry.system_id);
+		}
+		offset += entries.length;
+		if (entries.length === 0 || offset >= (page?.total ?? 0)) return recorded;
+	}
+}
+
 /** A single exploration step: navigate to the nearest unrecorded system, returning home first if needed. */
 class ExplorationIteration implements LibGoal {
 	readonly name = "exploration-iteration";
@@ -118,13 +150,8 @@ class ExplorationIteration implements LibGoal {
 		const state = await ctx.refreshState();
 
 		// Query intel database to see which systems are already recorded
-		const intelResult = await ctx.account.commands.spacemolt_intel.query_intel();
 		const minTick = this.options.minSubmittedAtTick;
-		const recordedSystemIds = new Set(
-			(intelResult.structuredContent?.entries ?? [])
-				.filter((e) => minTick === undefined || e.submitted_at_tick >= minTick)
-				.map((e) => e.system_id),
-		);
+		const recordedSystemIds = await recordedSystems(ctx, minTick);
 
 		const currentSystemId = state.location?.system_id ?? this.options.homeSystemId;
 
@@ -180,12 +207,7 @@ class ExplorationIteration implements LibGoal {
 
 			// Re-query intel from home position; map is static so reuse cached copy
 			const freshState = await ctx.refreshState();
-			const freshIntelResult = await ctx.account.commands.spacemolt_intel.query_intel();
-			const freshRecordedIds = new Set(
-				(freshIntelResult.structuredContent?.entries ?? [])
-					.filter((e) => minTick === undefined || e.submitted_at_tick >= minTick)
-					.map((e) => e.system_id),
-			);
+			const freshRecordedIds = await recordedSystems(ctx, minTick);
 			const homeSystemId = freshState.location?.system_id ?? this.options.homeSystemId;
 
 			const newTarget = bfsNearest(
@@ -269,16 +291,16 @@ export async function runExplorationLoop(
 	options: ExplorationLoopOptions,
 	ctx: LibGoalContext,
 ): Promise<LoopResult> {
-	const minFuelReserve = options.minFuelReserve ?? 10;
-	const repairThreshold = options.repairThreshold ?? 0.5;
-	const allowLawless = options.allowLawless ?? false;
-	const survey = options.survey ?? false;
-
 	// Upfront: verify faction has Level 2 Intel Center
 	log.info("Checking faction intel level...");
 	let intelLevel = 0;
 	try {
-		const intelResult = await ctx.account.commands.spacemolt_intel.intel_status();
+		const intelResult = await fetchBeforeLoop(
+			"faction intel status",
+			() => ctx.account.commands.spacemolt_intel.intel_status(),
+			options.loopOptions,
+		);
+		if (intelResult === undefined) return cancelledBeforeStart();
 		intelLevel = intelResult.structuredContent?.intel_level ?? 0;
 	} catch (err) {
 		const msg = errorMessage(err);
@@ -308,7 +330,12 @@ export async function runExplorationLoop(
 	let cachedSystems: MapSystem[] = [];
 	let homeEmpire = "";
 	try {
-		const mapResult = await ctx.account.commands.spacemolt.get_map();
+		const mapResult = await fetchBeforeLoop(
+			"the map",
+			() => ctx.account.commands.spacemolt.get_map(),
+			options.loopOptions,
+		);
+		if (mapResult === undefined) return cancelledBeforeStart();
 		const mapContent = mapResult.structuredContent;
 		if (!mapContent || !("systems" in mapContent)) {
 			return {
@@ -346,24 +373,23 @@ export async function runExplorationLoop(
 	}
 
 	log.info(
-		`Starting exploration loop: home=${options.systemId} (${homeEmpire || "lawless"}), allowLawless=${allowLawless}`,
+		`Starting exploration loop: home=${options.systemId} (${homeEmpire || "lawless"}), allowLawless=${options.allowLawless ?? false}`,
 	);
 
-	const iterationOptions: ExplorationIterationOptions = {
-		homeSystemId: options.systemId,
-		homeStationPoiId: options.stationPoiId,
-		homeBaseId: options.baseId,
-		homeEmpire,
-		allowLawless,
-		minFuelReserve,
-		repairThreshold,
-		survey,
-		minSubmittedAtTick: options.minSubmittedAtTick,
-		cachedSystems,
-	};
-
+	// Built per iteration so option patches (PATCH /loop) apply from the next one.
 	const factory: LibGoalFactory = (_state: Readonly<GameState>): LibGoal =>
-		new ExplorationIteration(iterationOptions);
+		new ExplorationIteration({
+			homeSystemId: options.systemId,
+			homeStationPoiId: options.stationPoiId,
+			homeBaseId: options.baseId,
+			homeEmpire,
+			allowLawless: options.allowLawless ?? false,
+			minFuelReserve: options.minFuelReserve ?? 10,
+			repairThreshold: options.repairThreshold ?? 0.5,
+			survey: options.survey ?? false,
+			minSubmittedAtTick: options.minSubmittedAtTick,
+			cachedSystems,
+		});
 
 	// Stop the loop when the last iteration returned alreadySatisfied (no more systems to record).
 	let lastResult: GoalResult | undefined;

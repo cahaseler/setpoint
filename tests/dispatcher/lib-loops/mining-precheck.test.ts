@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { resetItemCatalogForTests } from "../../../src/dispatcher/item-catalog.js";
 import { makeLibGoalContext } from "../../../src/dispatcher/lib-goal-context.js";
-import {
-	checkHarvesterForPoi,
-	resetResourceCatalogForTests,
-} from "../../../src/dispatcher/lib-loops/mining-precheck.js";
+import { checkHarvesterForPoi } from "../../../src/dispatcher/lib-loops/mining-precheck.js";
 import { FakeLibGoalAccount } from "../lib-fakes.js";
 
 /** A query_intel response exposing one system whose POIs include `beltPoiId`. */
@@ -51,12 +49,12 @@ describe("checkHarvesterForPoi", () => {
 	};
 
 	beforeEach(() => {
-		resetResourceCatalogForTests();
+		resetItemCatalogForTests();
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
-		resetResourceCatalogForTests();
+		resetItemCatalogForTests();
 	});
 
 	test("returns null when the required harvester is equipped", async () => {

@@ -2,6 +2,7 @@ import type { BuyResponse, ViewMarketResponse } from "@spacemolt/lib";
 import { createLogger } from "../../util/logger.js";
 import type { GoalResult } from "../goals.js";
 import { alreadySatisfied, failed, succeeded } from "../goals.js";
+import { itemCargoSize } from "../item-catalog.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
 
 const log = createLogger("goal:buy-items");
@@ -15,6 +16,13 @@ export interface BuyItemsOptions {
 		maxPrice: number;
 		maxQuantity?: number;
 	}>;
+	/**
+	 * Count units already aboard toward `maxQuantity`, so running this again
+	 * tops the hold up instead of buying another full load. The trading and
+	 * hauling loops set it: a leg retried after a failed sale still has its last
+	 * load aboard.
+	 */
+	countAboard?: boolean;
 }
 
 /**
@@ -22,6 +30,10 @@ export interface BuyItemsOptions {
  *
  * For each item in the list (in priority order), checks if sell orders
  * exist at or below the max price, and buys as much as fits in cargo.
+ *
+ * `maxPrice` picks the quantity, not the price paid: the game's `buy` has no
+ * price limit, so if the cheap stock goes first the purchase can fill higher.
+ * The result says so when the average paid comes out above the limit.
  *
  * Prerequisites: must be docked at a station.
  * Costs 1 tick per item type purchased.
@@ -102,9 +114,12 @@ export class LibBuyItems implements LibGoal {
 			// Calculate how much to buy
 			let toBuy = availableAtPrice;
 			if (entry.maxQuantity !== undefined) {
-				toBuy = Math.min(toBuy, entry.maxQuantity);
+				toBuy = Math.min(toBuy, entry.maxQuantity - this.unitsAboard(ctx, entry.itemId));
 			}
-			toBuy = Math.min(toBuy, freeSpace);
+			const unitSize =
+				ctx.state.cargo?.find((c) => c.item_id === entry.itemId)?.size ??
+				(await itemCargoSize(entry.itemId));
+			toBuy = Math.min(toBuy, Math.floor(freeSpace / unitSize));
 
 			if (toBuy <= 0) {
 				continue;
@@ -120,8 +135,16 @@ export class LibBuyItems implements LibGoal {
 			const details = response.delta.details as BuyResponse | undefined;
 			const totalCost = details?.total_cost ?? 0;
 			const quantityBought = details?.quantity ?? toBuy;
-			freeSpace -= quantityBought;
-			bought.push(`${quantityBought}x ${entry.itemId} for ${totalCost}cr`);
+			freeSpace -= quantityBought * unitSize;
+			const overpaid = quantityBought > 0 && totalCost / quantityBought > entry.maxPrice;
+			if (overpaid) {
+				log.warn(
+					`${entry.itemId}: paid ${totalCost}cr for ${quantityBought}, above the ${entry.maxPrice}cr limit`,
+				);
+			}
+			bought.push(
+				`${quantityBought}x ${entry.itemId} for ${totalCost}cr${overpaid ? ` (over the ${entry.maxPrice}cr limit)` : ""}`,
+			);
 		}
 
 		if (ticksUsed === 0) {
@@ -129,5 +152,12 @@ export class LibBuyItems implements LibGoal {
 		}
 
 		return succeeded(`Bought ${bought.length} item type(s): ${bought.join(", ")}`, ticksUsed);
+	}
+
+	private unitsAboard(ctx: LibGoalContext, itemId: string): number {
+		if (this.options.countAboard !== true) return 0;
+		return (ctx.state.cargo ?? [])
+			.filter((c) => c.item_id === itemId)
+			.reduce((sum, c) => sum + c.quantity, 0);
 	}
 }

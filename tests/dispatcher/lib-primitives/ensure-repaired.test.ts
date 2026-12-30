@@ -15,12 +15,40 @@ describe("LibEnsureRepaired", () => {
 	test("repairs and succeeds", async () => {
 		const account = new FakeLibGoalAccount(
 			{ ship: { hull: 40, max_hull: 100 }, location: { docked_at: "station-1" } },
-			{ repair: () => fakeMutationResult("repair") },
+			{
+				repair: () => {
+					account.setState({ ship: { hull: 100, max_hull: 100 } });
+					return fakeMutationResult("repair");
+				},
+			},
 		);
 		const result = await new LibEnsureRepaired().execute(makeLibGoalContext(account));
 		expect(result.success).toBe(true);
 		expect(result.ticksUsed).toBe(1);
 		expect(result.message).toContain("60");
+	});
+
+	test("a partial repair fails, unless the caller takes what it can get", async () => {
+		const damaged = (): FakeLibGoalAccount => {
+			const account: FakeLibGoalAccount = new FakeLibGoalAccount(
+				{ ship: { hull: 10, max_hull: 200 }, location: { docked_at: "station-1" } },
+				{
+					repair: () => {
+						account.setState({ ship: { hull: 35, max_hull: 200 } });
+						return fakeMutationResult("repair");
+					},
+				},
+			);
+			return account;
+		};
+		const strict = await new LibEnsureRepaired().execute(makeLibGoalContext(damaged()));
+		expect(strict.success).toBe(false);
+		expect(strict.message).toContain("35/200");
+		const tolerant = await new LibEnsureRepaired({ requireFull: false }).execute(
+			makeLibGoalContext(damaged()),
+		);
+		expect(tolerant.success).toBe(true);
+		expect(tolerant.message).toContain("35/200");
 	});
 
 	test("fails when not docked", async () => {

@@ -42,7 +42,9 @@ interface WreckSummary {
 
 /**
  * One fixed-site iteration: travel to the wreck POI, pick an un-towed wreck,
- * and process it end-to-end (tow → yard → drain → dispose).
+ * and process it end-to-end (tow → yard → drain → dispose). A wreck already in
+ * tow, left by an interrupted iteration, is taken to the yard first: the ship
+ * can't pick up another until it is gone.
  *
  * If the wreck site is clear, the iteration succeeds with a "no wrecks" result
  * so the loop idles and re-checks on the next pass. If LibProcessTowedWreck
@@ -61,6 +63,12 @@ class TowSalvageIteration implements LibGoal {
 	}
 
 	async execute(ctx: LibGoalContext): Promise<GoalResult> {
+		const inTow = (await ctx.refreshState()).player?.towing_wreck_id;
+		if (inTow) {
+			log.info(`Finishing wreck ${inTow}, already in tow`);
+			return this.process(ctx, inTow, 0);
+		}
+
 		// Get to the wreck site.
 		const travel = await runLibSequence(
 			[
@@ -83,8 +91,16 @@ class TowSalvageIteration implements LibGoal {
 		}
 
 		log.info(`Processing wreck ${target.id} from ${this.options.wreckPoiId}`);
+		return this.process(ctx, target.id, travel.ticksUsed);
+	}
+
+	private async process(
+		ctx: LibGoalContext,
+		wreckId: string,
+		ticksSoFar: number,
+	): Promise<GoalResult> {
 		const result = await new LibProcessTowedWreck({
-			wreckId: target.id,
+			wreckId,
 			yardSystemId: this.options.yardSystemId,
 			yardPoiId: this.options.yardPoiId,
 			yardBaseId: this.options.yardBaseId,
@@ -101,7 +117,7 @@ class TowSalvageIteration implements LibGoal {
 			this.stop.abort();
 		}
 
-		return { ...result, ticksUsed: travel.ticksUsed + result.ticksUsed };
+		return { ...result, ticksUsed: ticksSoFar + result.ticksUsed };
 	}
 }
 

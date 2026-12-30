@@ -60,7 +60,14 @@ export async function ensureFleet(
 	const leaderPosition = positionOf(leader);
 	const currentMembers = (status.members ?? []).filter((m) => !m.is_leader).map((m) => m.player_id);
 
-	const desired = [...new Set(options.members.map((m) => access.resolve(m) ?? m))];
+	// A member setpoint isn't connected to can still be recognised by the name
+	// the fleet lists; left as a name it would look like a stranger and be kicked.
+	const idByName = new Map(
+		(status.members ?? []).map((m) => [m.username?.toLowerCase(), m.player_id] as const),
+	);
+	const desired = [
+		...new Set(options.members.map((m) => access.resolve(m) ?? idByName.get(m.toLowerCase()) ?? m)),
+	];
 	const sizeBefore = currentMembers.length + (status.in_fleet ? 1 : 0);
 
 	if (desired.length === 0) {
@@ -93,6 +100,10 @@ export async function ensureFleet(
 	// admitting first would report fleet_full for members that are about to have
 	// room made for them, and spend the ticks anyway.
 	for (const playerId of currentMembers.filter((m) => !desired.includes(m))) {
+		if (leader.signal?.aborted) {
+			subjects.push(abortedMember(playerId, true));
+			continue;
+		}
 		try {
 			await kickFromFleet(leader, playerId);
 			ticksUsed++;
@@ -113,6 +124,10 @@ export async function ensureFleet(
 	for (const playerId of desired) {
 		if (currentMembers.includes(playerId)) {
 			subjects.push({ id: playerId, kind: "member", ok: true, action: "none" });
+			continue;
+		}
+		if (leader.signal?.aborted) {
+			subjects.push(abortedMember(playerId, false));
 			continue;
 		}
 		const outcome = await admitMember(leader, access, playerId, leaderPosition, {
@@ -137,6 +152,18 @@ export async function ensureFleet(
 			},
 		},
 	});
+}
+
+/** A member not reached because the leader was aborted first. */
+function abortedMember(playerId: string, inFleet: boolean): ReconcileSubject {
+	return {
+		id: playerId,
+		kind: "member",
+		ok: false,
+		action: "none",
+		message: "aborted",
+		before: { inFleet },
+	};
 }
 
 /** A refusal to touch someone else's fleet, reported as a failure rather than an empty success. */

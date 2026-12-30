@@ -1,6 +1,6 @@
 import type { StoredGameState } from "../../state/store.js";
 import { createLogger } from "../../util/logger.js";
-import type { GoalResult, LoopOptions, LoopResult } from "../goals.js";
+import type { LoopOptions, LoopResult } from "../goals.js";
 import { LibPrepareAtStation } from "../lib-compounds/prepare-at-station.js";
 import { LibTransferStorageToFaction } from "../lib-compounds/transfer-storage-to-faction.js";
 import type { LibGoal, LibGoalContext } from "../lib-goal-context.js";
@@ -36,13 +36,19 @@ export interface StorageTransferLoopOptions {
  * storage to fund refueling, rather than failing when the player is broke.
  *
  * The loop terminates when LibTransferStorageToFaction returns alreadySatisfied
- * (personal storage is empty or all at cap), or when stopped/cancelled.
+ * (personal storage is empty or all at cap), or when stopped/cancelled. The
+ * wallet is emptied into the treasury only until one pass has succeeded:
+ * docking tops it up from that same treasury, so moving the credits back every
+ * pass would never finish.
  */
 export function runStorageTransferLoop(
 	options: StorageTransferLoopOptions,
 	ctx: LibGoalContext,
 ): Promise<LoopResult> {
 	log.info(`Starting storage transfer loop: station=${options.baseId}`);
+
+	let creditsMoved = false;
+	let nothingLeft = false;
 
 	const factory: LibGoalFactory = (): LibGoal => ({
 		name: "storage-transfer-iteration",
@@ -56,40 +62,28 @@ export function runStorageTransferLoop(
 						...(options.refuel !== undefined ? { refuel: options.refuel } : {}),
 						cashSource: "faction",
 					}),
-					new LibTransferStorageToFaction({
-						...(options.excludeCredits !== undefined
-							? { excludeCredits: options.excludeCredits }
-							: {}),
-					}),
+					{
+						name: "transfer-storage-to-faction",
+						execute: async (transferCtx) => {
+							const result = await new LibTransferStorageToFaction({
+								excludeCredits: creditsMoved || options.excludeCredits === true,
+							}).execute(transferCtx);
+							if (result.success) {
+								creditsMoved = true;
+								nothingLeft = result.alreadySatisfied;
+							}
+							return result;
+						},
+					},
 				],
 				stepCtx,
 			),
 	});
 
-	// Track the last iteration result to detect when storage is empty.
-	// shouldContinue runs before each iteration with the current state,
-	// so we use onIterationComplete to capture the result and check it
-	// on the next shouldContinue call.
-	let lastResult: GoalResult | undefined;
-
-	// shouldContinue is typed against StoredGameState in the shared LoopOptions
-	// (see runLibLoop's cast comment) — this loop doesn't read state fields, so
-	// the type only matters for satisfying the shared signature.
-	const shouldContinue = (_iteration: number, _state: StoredGameState): boolean => {
-		if (lastResult?.alreadySatisfied) {
-			return false;
-		}
-		return true;
-	};
-
-	const onIterationComplete = (iteration: number, result: GoalResult): void => {
-		lastResult = result;
-		options.loopOptions?.onIterationComplete?.(iteration, result);
-	};
+	const shouldContinue = (_iteration: number, _state: StoredGameState): boolean => !nothingLeft;
 
 	return runLibLoop(factory, ctx, {
 		...options.loopOptions,
 		shouldContinue: options.loopOptions?.shouldContinue ?? shouldContinue,
-		onIterationComplete,
 	});
 }
