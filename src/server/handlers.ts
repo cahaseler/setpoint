@@ -34,6 +34,7 @@ import type { GameCallGate } from "../accounts/game-call-gate.js";
 import { withAccountLogging } from "../accounts/log-subject.js";
 import { type HazardModeStore, parseHazardSetting } from "../combat/hazard-mode-store.js";
 import type { Lifecycle } from "../lifecycle/lifecycle.js";
+import type { BattleFeed } from "../state/battle-feed.js";
 import type { CraftingEventsStore } from "../state/crafting-events-store.js";
 import type { EventBuffer } from "../state/event-buffer.js";
 import type { MarketSubscriptionKeeper } from "../state/market-subscription.js";
@@ -93,6 +94,8 @@ export interface HandlerContext {
 	/** Serialized `MarketUpdateEnvelope` JSON, one string per push. */
 	marketEventsStore: EventBuffer<string>;
 	marketSubscriptions: MarketSubscriptionKeeper;
+	/** The fleet-wide battle feed; one account holds the subscription. */
+	battleFeed: BattleFeed;
 	gameCallGate: GameCallGate;
 	hazardModeStore: HazardModeStore;
 	lifecycle: Lifecycle;
@@ -2920,4 +2923,29 @@ export async function handleMarketEvents(
 	}
 
 	return streamBuffered(ctx, ctx.marketEventsStore, actualId, (json) => json, release);
+}
+
+/**
+ * `GET /battles/events` — Server-Sent Events stream of every battle involving
+ * any pilot on the website account, or any member, station or drone of their
+ * factions.
+ *
+ * The first event is a snapshot of the battles in progress, so there is no
+ * backlog to replay. Another snapshot follows whenever updates may have been
+ * missed (see `BattleFeed`). If no account can subscribe the answer is 409,
+ * rather than a stream that never emits.
+ */
+export async function handleBattleFeedEvents(
+	_req: Request,
+	_params: RouteParams,
+	ctx: HandlerContext,
+): Promise<Response> {
+	try {
+		await ctx.battleFeed.ready();
+	} catch (err) {
+		return errorResponse(`Could not subscribe to the battle feed: ${errorMessage(err)}`, 409);
+	}
+	return ctx.eventStreams.respond((sink) =>
+		ctx.battleFeed.listen((event) => sink.send(JSON.stringify(event))),
+	);
 }

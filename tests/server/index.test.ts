@@ -60,6 +60,10 @@ describe("isUnboundedRequest", () => {
 		).toBe(true);
 	});
 
+	test("GET /battles/events is unbounded (long-lived SSE stream)", () => {
+		expect(isUnboundedRequest(new Request("http://x/battles/events"))).toBe(true);
+	});
+
 	test("GET .../combat/events is unbounded (long-lived SSE stream)", () => {
 		expect(
 			isUnboundedRequest(new Request("http://x/accounts/p1/combat/events", { method: "GET" })),

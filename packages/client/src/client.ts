@@ -1,7 +1,13 @@
 /** Transport core for `@setpoint/client` — fetch-based HTTP with retry/timeout. */
 
-import type { FleetOperationResult, JobRecord, LoopStatus, V2GameState } from "@setpoint/protocol";
-import { AccountApi, AccountsApi } from "./account.js";
+import type {
+	BattleFeedEvent,
+	FleetOperationResult,
+	JobRecord,
+	LoopStatus,
+	V2GameState,
+} from "@setpoint/protocol";
+import { AccountApi, AccountsApi, streamEvents } from "./account.js";
 import type { AccountConnectionStatus } from "./account.js";
 import { ConnectionError, DeprecatedGoalError, SetpointHttpError, TimeoutError } from "./errors.js";
 import { JobApi, type WaitForJobOptions, waitForJob } from "./jobs.js";
@@ -230,6 +236,20 @@ export class SetpointClient {
 	/** Returns the direct job lookup/wait API for the given async job id. */
 	job(jobId: string): JobApi {
 		return new JobApi(this, jobId);
+	}
+
+	/**
+	 * Streams every battle involving any pilot on the website account, or any
+	 * member, station or drone of their factions. One stream covers them all.
+	 *
+	 * The first event is a `snapshot` of the battles in progress, then an
+	 * `update` for each push. A later `snapshot` means updates may have been
+	 * missed: replace everything you hold with it. The generator ends when the
+	 * connection closes (a daemon restart, for one) or `signal` aborts; reopen it
+	 * and the new snapshot catches you up.
+	 */
+	battleEvents(opts?: { signal?: AbortSignal }): AsyncGenerator<BattleFeedEvent, void, void> {
+		return streamEvents<BattleFeedEvent>(`${this.baseUrl}/battles/events`, opts);
 	}
 
 	/** Daemon health and uptime. */

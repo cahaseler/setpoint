@@ -12,6 +12,7 @@ import type { CombatModeStore } from "../combat/combat-mode-store.js";
 import type { GameCallGate } from "../accounts/game-call-gate.js";
 import type { HazardModeStore } from "../combat/hazard-mode-store.js";
 import type { Lifecycle } from "../lifecycle/lifecycle.js";
+import type { BattleFeed } from "../state/battle-feed.js";
 import type { CraftingEventsStore } from "../state/crafting-events-store.js";
 import type { EventBuffer } from "../state/event-buffer.js";
 import type { MarketSubscriptionKeeper } from "../state/market-subscription.js";
@@ -28,6 +29,7 @@ import {
 	handleAddAccount,
 	handleBatchGoal,
 	handleBatchGoalAsync,
+	handleBattleFeedEvents,
 	handleBattleLogEvents,
 	handleCombatEvents,
 	handleCombatHeartbeat,
@@ -96,7 +98,9 @@ export function resolveBindHost(env: Record<string, string | undefined> = proces
 export function isUnboundedRequest(req: Request): boolean {
 	const { pathname } = new URL(req.url);
 	if (req.method === "GET") {
-		return /\/(crafting|combat|pirate-radio|battle-log|observation|market)\/events$/.test(pathname);
+		return /\/(crafting|combat|pirate-radio|battle-log|observation|market|battles)\/events$/.test(
+			pathname,
+		);
 	}
 	if (req.method === "POST") {
 		return (
@@ -135,6 +139,7 @@ export interface ServerOptions {
 	/** Serialized `MarketUpdateEnvelope` JSON, one string per push. */
 	marketEventsStore: EventBuffer<string>;
 	marketSubscriptions: MarketSubscriptionKeeper;
+	battleFeed: BattleFeed;
 	gameCallGate: GameCallGate;
 	hazardModeStore: HazardModeStore;
 	lifecycle: Lifecycle;
@@ -396,6 +401,9 @@ export function buildRoutes(ctx: HandlerContext): RouteTable {
 		// Market change feed (SSE) — subscribes whenever the account is docked and
 		// re-subscribes on each dock, since the server drops it on every undock.
 		"/accounts/:playerId/market/events": { GET: r(handleMarketEvents) },
+		// Battle feed (SSE) — every battle of the whole fleet and its factions.
+		// Not under an account: one subscription covers them all.
+		"/battles/events": { GET: r(handleBattleFeedEvents) },
 	};
 }
 
@@ -430,6 +438,7 @@ export function startServer(options: ServerOptions): DispatcherServer {
 		observationSubscriptions: options.observationSubscriptions,
 		marketEventsStore: options.marketEventsStore,
 		marketSubscriptions: options.marketSubscriptions,
+		battleFeed: options.battleFeed,
 		gameCallGate: options.gameCallGate,
 		hazardModeStore: options.hazardModeStore,
 		lifecycle: options.lifecycle,

@@ -15,6 +15,7 @@ import { errorResponse } from "../../src/server/http.js";
 import { buildRoutes } from "../../src/server/index.js";
 import { JobManager } from "../../src/server/job-manager.js";
 import { LoopManager } from "../../src/server/loop-manager.js";
+import { BattleFeed } from "../../src/state/battle-feed.js";
 import { CraftingEventsStore } from "../../src/state/crafting-events-store.js";
 import { createMemoryDatabase } from "../../src/state/database.js";
 import { type EventBuffer, createEventBuffer } from "../../src/state/event-buffer.js";
@@ -127,6 +128,7 @@ describe("Server integration", () => {
 			observationSubscriptions: new ObservationSubscriptionKeeper(),
 			marketEventsStore,
 			marketSubscriptions: new MarketSubscriptionKeeper(),
+			battleFeed: new BattleFeed(() => accounts),
 			gameCallGate: new GameCallGate(),
 			hazardModeStore: { get: () => ({ mode: "retreat" }) } as unknown as HazardModeStore,
 			lifecycle: new Lifecycle(),
@@ -341,6 +343,23 @@ describe("Server integration", () => {
 
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Content-Type")).toBe("text/event-stream");
+		controller.abort();
+	});
+
+	test("GET /battles/events streams the fleet's battles, starting with those in progress", async () => {
+		const controller = new AbortController();
+		const res = await fetch(`${base}/battles/events`, { signal: controller.signal });
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Content-Type")).toBe("text/event-stream");
+		const reader = res.body?.getReader();
+		let text = "";
+		while (!text.includes('"type":"snapshot"')) {
+			const chunk = await reader?.read();
+			if (!chunk || chunk.done) break;
+			text += new TextDecoder().decode(chunk.value);
+		}
+		expect(text).toContain('"battles":[]');
 		controller.abort();
 	});
 

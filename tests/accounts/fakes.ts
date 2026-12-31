@@ -1,4 +1,6 @@
 import type {
+	BattleFeedEntry,
+	BattleFeedResponse,
 	ClerkPlayer,
 	Commands,
 	ConnectionClosedError,
@@ -144,6 +146,29 @@ export class FakeAccount implements LibManagedAccount {
 		this.observationSubscribed = true;
 		this.observationActiveScan = activeScan;
 		return Promise.resolve({} as SubscribeObservationResponse);
+	}
+	battlesSubscribed = false;
+	/** The battles in progress the feed reports once subscribed. */
+	battlesInProgress: BattleFeedEntry[] = [];
+	/** Set to make `subscribeBattles` reject. */
+	battleSubscribeError: Error | null = null;
+	battleSubscribeCalls = 0;
+	subscribeBattles(): Promise<BattleFeedResponse> {
+		this.battleSubscribeCalls++;
+		if (this.battleSubscribeError) return Promise.reject(this.battleSubscribeError);
+		this.battlesSubscribed = true;
+		return Promise.resolve({
+			action: "subscribe_battles",
+			active: this.battlesInProgress,
+			message: "",
+		});
+	}
+	unsubscribeBattles(): Promise<void> {
+		this.battlesSubscribed = false;
+		return Promise.resolve();
+	}
+	battles(): BattleFeedEntry[] | null {
+		return this.battlesSubscribed ? this.battlesInProgress : null;
 	}
 	private readonly disconnectedListeners = new Set<(err: ConnectionClosedError) => void>();
 	onDisconnected(listener: (err: ConnectionClosedError) => void): () => void {
