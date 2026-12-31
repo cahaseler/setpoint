@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EventStreams } from "../../src/server/event-stream.js";
+import { InFlightRequests } from "../../src/server/in-flight.js";
 import {
 	isUnboundedRequest,
 	resolveBindHost,
@@ -145,6 +146,51 @@ describe("stopGracefully", () => {
 		const start = performance.now();
 		await stopGracefully(loopManager, server, 5_000);
 		expect(performance.now() - start).toBeLessThan(1_000);
+	});
+
+	/** A server with one mutating request in flight that lasts `ms`. */
+	const serveBusy = async (ms: number) => {
+		const inFlight = new InFlightRequests();
+		const server = Bun.serve({
+			port: 0,
+			fetch: (req) =>
+				req.method === "GET"
+					? new Response("read")
+					: inFlight.track("POST /raw", async () => {
+							await Bun.sleep(ms);
+							return new Response("done");
+						}),
+		});
+		const url = `http://127.0.0.1:${server.port}`;
+		const answer = fetch(url, { method: "POST" }).then(
+			(res) => res.text(),
+			() => "dropped",
+		);
+		while (inFlight.labels().length === 0) await Bun.sleep(1);
+		return { inFlight, server, url, answer };
+	};
+	const noLoops = { stopAll: () => Promise.resolve() };
+
+	test("a handover answers reads until the requests in flight are done", async () => {
+		const { inFlight, server, url, answer } = await serveBusy(300);
+		const stopped = stopGracefully(noLoops, server, 5_000, inFlight);
+		await Bun.sleep(100);
+		expect(await (await fetch(url)).text()).toBe("read");
+		expect(await answer).toBe("done");
+		await stopped;
+		await expect(fetch(url)).rejects.toThrow();
+	});
+
+	test("a handover closes the port only briefly when a request outlasts the grace period", async () => {
+		const { inFlight, server, url } = await serveBusy(3_000);
+		const start = performance.now();
+		const stopped = stopGracefully(noLoops, server, 400, inFlight);
+		await Bun.sleep(300);
+		expect(await (await fetch(url)).text()).toBe("read");
+		await stopped;
+		const elapsed = performance.now() - start;
+		expect(elapsed).toBeGreaterThanOrEqual(390);
+		expect(elapsed).toBeLessThan(1_500);
 	});
 });
 

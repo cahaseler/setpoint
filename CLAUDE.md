@@ -293,9 +293,12 @@ task of the agent session — see below. It:
 4. Once standby holds the fleet, it asks the running daemon to hand over
    (`POST /lifecycle/handover`). That one refuses new mutating requests with
    503 `code: "handover"` and `Retry-After: 5`, stops its loops and async jobs
-   (up to 10s, still answering GETs), ends its event streams and shuts down.
+   (up to 10s), then waits for the mutating requests already in flight (up to
+   another 10s) and logs any it has to drop. It answers GETs throughout. Only
+   then does it end its event streams, close the port and exit. Don't leave
+   that waiting to `server.stop()`, which closes the port first.
    The new one binds the port, resumes every persisted loop and job, and logs
-   `READY`. The port is closed for well under a second. The new one first
+   `READY`. The port is closed for under a second. The new one first
    reloads combat and hazard modes, which may have changed while it connected,
    and re-reads every account, eight at a time, resuming each as soon as its own
    re-read is in; until then goal, loop, abort and fleet requests for it get
