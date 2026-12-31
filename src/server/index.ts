@@ -71,6 +71,7 @@ import {
 	handleStopLoop,
 } from "./handlers.js";
 import { type RouteHandler, errorResponse } from "./http.js";
+import { InFlightRequests } from "./in-flight.js";
 import { JobManager } from "./job-manager.js";
 import { LoopManager } from "./loop-manager.js";
 
@@ -167,6 +168,12 @@ export interface DispatcherServer {
 
 export const SHUTDOWN_GRACE_MS = 10_000;
 
+/**
+ * How long a handover waits, port closed, for the last responses to go out.
+ * Whatever takes longer has already had its grace period with the port open.
+ */
+export const HANDOVER_CLOSE_MS = 250;
+
 /** Work setpoint starts by itself, which no successor picks up again. */
 const UNRESUMED_WORK: ReadonlySet<string> = new Set(["hazard-retreat", "combat-recovery"]);
 
@@ -223,11 +230,18 @@ export async function stopServerWithGracePeriod(
  * `loopManager.stopAll()` needs the same bound as the HTTP drain — otherwise
  * one slow-to-abort loop stalls shutdown indefinitely and the HTTP grace
  * period never even gets a chance to run.
+ *
+ * `server.stop()` closes the port at once and then waits for the requests in
+ * flight, so a handover passes `inFlight` to wait for them first, with the port
+ * still open: reads keep being answered, and mutations get the handover 503
+ * instead of a refused connection. That only works because a draining daemon
+ * accepts no new mutations; otherwise the wait might never see none in flight.
  */
 export async function stopGracefully(
 	loopManager: { stopAll(): Promise<void> },
 	server: { stop(closeActiveConnections?: boolean): Promise<void> },
 	graceMs: number,
+	inFlight?: InFlightRequests,
 ): Promise<void> {
 	const loopsTimedOut = await waitUpTo(graceMs, loopManager.stopAll());
 	if (loopsTimedOut) {
@@ -235,7 +249,17 @@ export async function stopGracefully(
 			`Shutdown grace period (${graceMs}ms) elapsed with loop(s) still running — proceeding without waiting further`,
 		);
 	}
-	await stopServerWithGracePeriod(server, graceMs);
+	if (inFlight === undefined) {
+		await stopServerWithGracePeriod(server, graceMs);
+		return;
+	}
+	if (await waitUpTo(graceMs, inFlight.settled())) {
+		const labels = inFlight.labels();
+		log.warn(
+			`Shutdown grace period (${graceMs}ms) elapsed with ${labels.length} request(s) still waiting on the game — dropping them: ${labels.join(", ")}`,
+		);
+	}
+	await stopServerWithGracePeriod(server, HANDOVER_CLOSE_MS);
 }
 
 /** Routes that start, change or stop a ship's work. */
@@ -284,6 +308,7 @@ type RouteTable = Record<
 function route(
 	handler: RouteHandler<HandlerContext>,
 	ctx: HandlerContext,
+	inFlight: InFlightRequests,
 ): (req: Bun.BunRequest, server: Bun.Server<undefined>) => Promise<Response> {
 	return async (req: Bun.BunRequest, server: Bun.Server<undefined>): Promise<Response> => {
 		if (isUnboundedRequest(req)) {
@@ -299,7 +324,9 @@ function route(
 			if (awaitsResume(ctx, target["playerId"])) return handoverResponse();
 		}
 		try {
-			return await handler(req, req.params as Record<string, string>, ctx);
+			const run = async () => handler(req, req.params as Record<string, string>, ctx);
+			if (req.method === "GET") return await run();
+			return await inFlight.track(`${req.method} ${pathname}`, run);
 		} catch (err) {
 			log.error(`Handler error: ${errorMessage(err)}`);
 			return errorResponse("Internal server error", 500);
@@ -319,8 +346,11 @@ function route(
  * a route registered here at the wrong path is then a test failure, not a
  * silent 404 in production.
  */
-export function buildRoutes(ctx: HandlerContext): RouteTable {
-	const r = (handler: RouteHandler<HandlerContext>) => route(handler, ctx);
+export function buildRoutes(
+	ctx: HandlerContext,
+	inFlight: InFlightRequests = new InFlightRequests(),
+): RouteTable {
+	const r = (handler: RouteHandler<HandlerContext>) => route(handler, ctx, inFlight);
 	return {
 		"/dashboard/data": { GET: r(handleDashboardData) },
 		"/health": { GET: r(handleHealth) },
@@ -418,6 +448,7 @@ export function startServer(options: ServerOptions): DispatcherServer {
 	const loopManager = new LoopManager();
 	loopManager.setConfigDir(options.configDir);
 	const eventStreams = new EventStreams();
+	const inFlight = new InFlightRequests();
 	const executingGoals = options.executingGoals ?? new Map<string, ExecutingGoalEntry>();
 
 	// The job manager is filled in once the port is bound, below. No request
@@ -459,7 +490,7 @@ export function startServer(options: ServerOptions): DispatcherServer {
 		//
 		// The routes that can take longer lift it with server.timeout(req, 0).
 		idleTimeout: 255,
-		routes: buildRoutes(ctx),
+		routes: buildRoutes(ctx, inFlight),
 		fetch: () => errorResponse("Not found", 404),
 	});
 
@@ -499,6 +530,7 @@ export function startServer(options: ServerOptions): DispatcherServer {
 					},
 				},
 				SHUTDOWN_GRACE_MS,
+				options.lifecycle.phase === "draining" ? inFlight : undefined,
 			);
 			log.info("Server stopped");
 		},

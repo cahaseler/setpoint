@@ -12,6 +12,7 @@ import { Lifecycle } from "../../src/lifecycle/lifecycle.js";
 import { EventStreams } from "../../src/server/event-stream.js";
 import type { HandlerContext } from "../../src/server/handlers.js";
 import { errorResponse } from "../../src/server/http.js";
+import { InFlightRequests } from "../../src/server/in-flight.js";
 import { buildRoutes } from "../../src/server/index.js";
 import { JobManager } from "../../src/server/job-manager.js";
 import { LoopManager } from "../../src/server/loop-manager.js";
@@ -76,6 +77,7 @@ function makeMockAccount(
 
 describe("Server integration", () => {
 	let server: ReturnType<typeof Bun.serve>;
+	const inFlight = new InFlightRequests();
 	let base: string;
 	let handlerCtx: HandlerContext;
 	let pirateRadioStore: EventBuffer<PirateRadioEnvelope>;
@@ -142,7 +144,7 @@ describe("Server integration", () => {
 		// these tests instead of a silent 404 in production.
 		server = Bun.serve({
 			port: 0, // random available port
-			routes: buildRoutes(ctx),
+			routes: buildRoutes(ctx, inFlight),
 			fetch: () => errorResponse("Not found", 404),
 		});
 
@@ -164,6 +166,19 @@ describe("Server integration", () => {
 		expect(body["status"]).toBe("ok");
 		expect(body["accounts"]).toBe(3);
 		expect(typeof body["uptime"]).toBe("number");
+	});
+
+	test("a handover waits for mutating requests, not for reads", async () => {
+		const track = spyOn(inFlight, "track");
+		try {
+			await fetch(`${base}/health`);
+			expect(track).not.toHaveBeenCalled();
+			await fetch(`${base}/accounts/nobody/raw`, { method: "POST" });
+			expect(track.mock.calls.map(([label]) => label)).toEqual(["POST /accounts/nobody/raw"]);
+			expect(inFlight.labels()).toEqual([]);
+		} finally {
+			track.mockRestore();
+		}
 	});
 
 	// ── Accounts ─────────────────────────────────────────────────────
