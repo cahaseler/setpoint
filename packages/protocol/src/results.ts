@@ -1,4 +1,6 @@
 import type {
+	BattleFeedEntry,
+	BattleFeedUpdateEvent,
 	CloakedContact,
 	CraftingUpdateEvent,
 	MarketItem,
@@ -405,6 +407,18 @@ export interface MarketUpdateEnvelope {
 	receivedAt: string;
 	event: MarketUpdateEvent;
 }
+
+/**
+ * One event on `GET /battles/events` (SSE), the battles of the whole fleet.
+ *
+ * `snapshot` is every battle in progress. It is always the first event, and is
+ * sent again whenever updates may have been missed: replace everything you hold
+ * with it, since a battle it leaves out is over. `update` is the game's own
+ * push; replace the battle with the same `battle_id`, and drop it on `ended`.
+ */
+export type BattleFeedEvent =
+	| { type: "snapshot"; receivedAt: string; battles: BattleFeedEntry[] }
+	| ({ type: "update"; receivedAt: string } & BattleFeedUpdateEvent);
 
 /**
  * A single combat-relevant push, timestamped on receipt and delivered over

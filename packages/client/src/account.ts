@@ -471,7 +471,7 @@ export class AccountCombatApi {
  * each `data:` frame parsed as `T`, and runs until the connection closes or
  * `signal` aborts.
  */
-async function* streamEvents<T>(
+export async function* streamEvents<T>(
 	url: string,
 	opts?: { signal?: AbortSignal },
 ): AsyncGenerator<T, void, void> {

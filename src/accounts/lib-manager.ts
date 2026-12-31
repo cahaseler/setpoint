@@ -1,4 +1,5 @@
 import {
+	type BattleFeedUpdateEvent,
 	COMBAT_NOTIFICATION_TYPES,
 	type CombatNotificationType,
 	type CraftingUpdateEvent,
@@ -107,6 +108,16 @@ export interface LibAccountManagerOptions {
 	 */
 	onMarketUpdate?: (playerId: string, event: MarketUpdateEvent, account: LibManagedAccount) => void;
 	/**
+	 * Called on every `battle_feed_update` push. Only the account holding the
+	 * battle feed subscription receives any; see `BattleFeed`.
+	 */
+	onBattleFeedUpdate?: (event: BattleFeedUpdateEvent, account: LibManagedAccount) => void;
+	/**
+	 * Called when an account's connection is back after a drop, with the lib's
+	 * subscriptions already restored.
+	 */
+	onReconnected?: (account: LibManagedAccount) => void;
+	/**
 	 * Holds game calls back while the game has said to stop — an account
 	 * rate-limited, or the IP blocked. Installed on every account as it is
 	 * indexed. See `game-call-gate.ts`.
@@ -164,12 +175,17 @@ export class LibAccountManager {
 			}
 			this.indexAndWire(account);
 		});
-		// Purely informational — the same instance survives a reconnect in
-		// place, so nothing needs re-indexing; this just makes a recovered
-		// account visible in the log instead of an outage silently ending with
-		// no record of it.
+		// The same instance survives a reconnect in place, so nothing needs
+		// re-indexing; this makes a recovered account visible in the log instead
+		// of an outage silently ending with no record of it, and tells the
+		// battle feed that pushes may have been missed.
 		this.client.onAccountReconnected((account) => {
 			log.info(`[${account.id ?? "?"}] Account reconnected`);
+			try {
+				this.opts.onReconnected?.(account);
+			} catch (err) {
+				log.error(`[${account.id ?? "?"}] onReconnected handler threw: ${errorMessage(err)}`);
+			}
 		});
 		this.client.onAccountDisconnected((id, err) => {
 			log.warn(
@@ -420,6 +436,18 @@ export class LibAccountManager {
 					onMarketUpdate(playerId, event, account);
 				} catch (err) {
 					log.error(`[${playerId}] onMarketUpdate handler threw: ${errorMessage(err)}`);
+				}
+			});
+		}
+		const onBattleFeedUpdate = this.opts.onBattleFeedUpdate;
+		if (onBattleFeedUpdate) {
+			// Same isolation rationale as the handlers above — a throwing
+			// handler must never escape back into the lib's frame routing.
+			account.on("battle_feed_update", (event) => {
+				try {
+					onBattleFeedUpdate(event, account);
+				} catch (err) {
+					log.error(`[${playerId}] onBattleFeedUpdate handler threw: ${errorMessage(err)}`);
 				}
 			});
 		}

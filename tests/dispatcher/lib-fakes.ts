@@ -1,4 +1,6 @@
 import type {
+	BattleFeedEntry,
+	BattleFeedResponse,
 	ClerkPlayer,
 	Commands,
 	ConnectionClosedError,
@@ -297,6 +299,31 @@ export class FakeLibManagedAccount extends FakeLibGoalAccount implements LibMana
 		return snapshot ?? ({} as SubscribeObservationResponse);
 	}
 
+	/** Set false to simulate an account whose socket is down. */
+	authenticated = true;
+	battlesSubscribed = false;
+	/** The battles in progress the feed reports once subscribed. */
+	battlesInProgress: BattleFeedEntry[] = [];
+	/** Set to make `subscribeBattles` reject. */
+	battleSubscribeError: Error | null = null;
+	battleSubscribeCalls = 0;
+	subscribeBattles(): Promise<BattleFeedResponse> {
+		this.battleSubscribeCalls++;
+		if (this.battleSubscribeError) return Promise.reject(this.battleSubscribeError);
+		this.battlesSubscribed = true;
+		return Promise.resolve({
+			action: "subscribe_battles",
+			active: this.battlesInProgress,
+			message: "",
+		});
+	}
+	unsubscribeBattles(): Promise<void> {
+		this.battlesSubscribed = false;
+		return Promise.resolve();
+	}
+	battles(): BattleFeedEntry[] | null {
+		return this.battlesSubscribed ? this.battlesInProgress : null;
+	}
 	private readonly disconnectedListeners = new Set<(err: ConnectionClosedError) => void>();
 	onDisconnected(listener: (err: ConnectionClosedError) => void): () => void {
 		this.disconnectedListeners.add(listener);

@@ -56,6 +56,16 @@ export type ObservationUpdateEvent = NotificationPayloads["observation_update"];
  */
 export type MarketUpdateEvent = NotificationPayloads["market_update"];
 
+/**
+ * A single `battle_feed_update` push: at most one a tick, listing the battles
+ * that started, changed or ended for any pilot on the website account or any
+ * member or station of their factions. Each entry is that battle's full state.
+ */
+export type BattleFeedUpdateEvent = NotificationPayloads["battle_feed_update"];
+
+/** One battle on the feed. `your_ships` lists which of ours are in it, and on which side. */
+export type { BattleFeedEntry, BattleFeedShip } from "@spacemolt/lib";
+
 /** A pirate NPC present at a watched POI. */
 export type ObservedPirate = PirateInfo;
 /** An empire NPC present at a watched POI. */

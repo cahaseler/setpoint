@@ -1,4 +1,6 @@
 import type {
+	BattleFeedEntry,
+	BattleFeedResponse,
 	ClerkPlayer,
 	Commands,
 	ConnectionClosedError,
@@ -123,6 +125,17 @@ export interface LibManagedAccount {
 	readonly observationActiveScan: boolean;
 	/** Unsubscribe from the observation watch and clear its cache. */
 	unsubscribeObservation(): Promise<void>;
+	/**
+	 * Follow the battles of every pilot on the website account and of their
+	 * factions. One account's subscription covers all of them; `BattleFeed`
+	 * decides which one holds it. The lib restores it on a reconnect.
+	 */
+	subscribeBattles(): Promise<BattleFeedResponse>;
+	/** Whether this account holds a battle feed subscription. */
+	readonly battlesSubscribed: boolean;
+	unsubscribeBattles(): Promise<void>;
+	/** The battles in progress, or null when not subscribed. */
+	battles(): BattleFeedEntry[] | null;
 	/**
 	 * Listen for a typed server push by notification type (e.g. `crafting_update`).
 	 * Returns an unsubscribe function. Unlike market/observation, most

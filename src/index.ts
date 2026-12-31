@@ -45,6 +45,7 @@ import { startJobPruner } from "./server/job-pruner.js";
 import { LoopManager } from "./server/loop-manager.js";
 import { parseLoopOptions } from "./server/loop-options.js";
 import { makeProjectingOnStateChange } from "./state/attach-projector.js";
+import { BattleFeed } from "./state/battle-feed.js";
 import { CraftingEventsStore } from "./state/crafting-events-store.js";
 import { createDatabase } from "./state/database.js";
 import { logDrift } from "./state/drift-logger.js";
@@ -264,7 +265,10 @@ async function main(): Promise<void> {
 			if (error !== undefined) gameCallGate.noteConnectionClosed(error);
 		},
 	});
-	const manager = new LibAccountManager(client, libConfig, {
+	// The fleet-wide battle feed behind GET /battles/events. One account holds
+	// the subscription for all of them.
+	const battleFeed: BattleFeed = new BattleFeed(() => manager.getAll());
+	const manager: LibAccountManager = new LibAccountManager(client, libConfig, {
 		onStateChange,
 		onDrift,
 		onCraftingUpdate,
@@ -272,6 +276,8 @@ async function main(): Promise<void> {
 		onPirateRadio,
 		onObservationUpdate,
 		onMarketUpdate,
+		onBattleFeedUpdate: (event, account) => battleFeed.handleUpdate(account, event),
+		onReconnected: (account) => battleFeed.handleReconnected(account),
 		gate: gameCallGate,
 		onHazardWarning: (playerId, warning) => hazardRef.current?.handle(playerId, warning),
 	});
@@ -311,6 +317,7 @@ async function main(): Promise<void> {
 				observationSubscriptions,
 				marketEventsStore,
 				marketSubscriptions,
+				battleFeed,
 				gameCallGate,
 				hazardModeStore,
 				combatModeStore,

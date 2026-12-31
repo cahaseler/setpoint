@@ -127,6 +127,7 @@ also accepts a username (case-insensitive).
 | GET | `/accounts/:playerId/pirate-radio/events` | Intercepted pirate transmissions (SSE) |
 | GET | `/accounts/:playerId/observation/events` | Live observation change feed (SSE, subscribes for you) |
 | GET | `/accounts/:playerId/market/events` | Live station order-book changes (SSE, subscribes for you) |
+| GET | `/battles/events` | Live battles of the whole fleet and its factions (SSE, subscribes for you) |
 | GET | `/accounts/:playerId/battle-log/events` | Tick-by-tick battle log (SSE) |
 | GET/POST | `/log-level` | Get or set the log level |
 

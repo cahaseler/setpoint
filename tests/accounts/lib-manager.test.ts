@@ -1080,6 +1080,35 @@ describe("LibAccountManager", () => {
 		});
 	});
 
+	describe("battle feed", () => {
+		test("forwards battle_feed_update pushes and reconnects, and contains a throwing handler", async () => {
+			const error = spyOn(console, "error").mockImplementation(() => {});
+			const seen: string[] = [];
+			const { client, accounts } = setup([player("Alpha", "pid-a")]);
+			const mgr = new LibAccountManager(
+				client,
+				{ clerkApiKey: "k" },
+				{
+					onBattleFeedUpdate: (event, account) => {
+						seen.push(`update ${event.tick} ${account.id}`);
+						throw new Error("stream gone");
+					},
+					onReconnected: (account) => {
+						seen.push(`reconnected ${account.id}`);
+						throw new Error("stream gone");
+					},
+				},
+			);
+			await mgr.connect();
+
+			accounts.get("Alpha")?.emitNotification("battle_feed_update", { tick: 3, updates: [] });
+			client.simulateReconnected("Alpha");
+
+			expect(seen).toEqual(["update 3 Alpha", "reconnected Alpha"]);
+			error.mockRestore();
+		});
+	});
+
 	describe("observation updates", () => {
 		test("forwards observation_update pushes to onObservationUpdate", async () => {
 			const events: Array<{ playerId: string; tick: number; accountId: string | undefined }> = [];

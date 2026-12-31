@@ -27,6 +27,7 @@ import {
 	type HandlerContext,
 	handleAbortAccount,
 	handleAddAccount,
+	handleBattleFeedEvents,
 	handleBattleLogEvents,
 	handleCombatEvents,
 	handleCraftingEvents,
@@ -66,6 +67,7 @@ import {
 } from "../../src/server/handlers.js";
 import { JobManager } from "../../src/server/job-manager.js";
 import type { LoopManager, LoopStatus } from "../../src/server/loop-manager.js";
+import { BattleFeed } from "../../src/state/battle-feed.js";
 import { CraftingEventsStore } from "../../src/state/crafting-events-store.js";
 import { createMemoryDatabase } from "../../src/state/database.js";
 import { createEventBuffer } from "../../src/state/event-buffer.js";
@@ -242,6 +244,7 @@ function makeContext(
 		observationSubscriptions: new ObservationSubscriptionKeeper(),
 		marketEventsStore: createEventBuffer<string>(),
 		marketSubscriptions: new MarketSubscriptionKeeper(),
+		battleFeed: new BattleFeed(() => accounts),
 		gameCallGate: new GameCallGate(),
 		hazardModeStore: { get: () => ({ mode: "retreat" }) } as unknown as HazardModeStore,
 		lifecycle: new Lifecycle(),
@@ -4674,6 +4677,18 @@ describe("handleMarketEvents", () => {
 		await res.body?.cancel();
 
 		expect(ctx.marketSubscriptions.hasSubscribers("p1")).toBe(false);
+	});
+});
+
+describe("handleBattleFeedEvents", () => {
+	test("answers 409 when no account can subscribe", async () => {
+		const res = await handleBattleFeedEvents(
+			new Request("http://localhost/battles/events"),
+			{},
+			makeContext({ accounts: [] }),
+		);
+		expect(res.status).toBe(409);
+		expect(((await res.json()) as { error: string }).error).toContain("no account is connected");
 	});
 });
 
